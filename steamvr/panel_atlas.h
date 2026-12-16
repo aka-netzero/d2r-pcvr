@@ -7,6 +7,8 @@
 #include "glyph_trail.h"
 #include "grab_hint.h"
 #include "guard_strain.h"
+#include "hit_indicator.h"
+#include "identify_cursor.h"
 #include "notice_card.h"
 #include "stash_buttons.h"
 #include "stash_tab_highlight.h"
@@ -35,6 +37,10 @@ constexpr int Gap=8;
 // beside it.
 constexpr Region Gameplay{0,0,1024,1024};
 constexpr Region Pointer{Gameplay.w+Gap,0,64,96};
+// Inside the gameplay art's top left, which no quad showed (PaintGameplay): the hit indicator's glow
+// (hit_indicator.h) at each of its strengths, three to a row, clear of the sewer prompts at (512, 384).
+constexpr Region HitGlow(int step){return {Gameplay.x+(step%3)*(hitdir::CellWidth+Gap),Gameplay.y+(step/3)*(hitdir::CellHeight+Gap),hitdir::CellWidth,hitdir::CellHeight};}
+static_assert(3*(hitdir::CellWidth+Gap)<=512&&((hitdir::Steps+2)/3)*(hitdir::CellHeight+Gap)<=384,"the hit glows stay in the gameplay art's unused corner");
 constexpr Region Compass{0,Gameplay.h+Gap,compass::Width,compass::Height};
 constexpr Region Leather{0,Compass.y+Compass.h+Gap,1024,800};
 // Beside the leather: the tabbed menu's Advanced Stats button (stats_button.h), and lit
@@ -103,6 +109,8 @@ constexpr Region Settings{0,0,settings::Width,settings::Height};
 static_assert(Settings.w==settings::draw::CanvasWidth&&Settings.h==settings::draw::CanvasHeight,
     "VR Settings' painted canvas must equal its shared-atlas region");
 constexpr Region Glyph{Settings.x+Settings.w+Gap,0,glyphtrail::Size,glyphtrail::Size};   // glyph casting's trail
+// Right of the trail: identify's cursor for the laser's tip (identify_cursor.h), repainted when the game's changes.
+constexpr Region Cursor{Glyph.x+Glyph.w+Gap,0,identifycursor::Side,identifycursor::Side};
 constexpr Region Blood{0,Settings.h+Gap,blood::Size,blood::Size};
 constexpr Region Strain{Blood.x+Blood.w+Gap,Blood.y,strain::Size,strain::Size};
 constexpr Region Notice{Strain.x+Strain.w+Gap,Blood.y,notice::Width,notice::Height};

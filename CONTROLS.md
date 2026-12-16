@@ -218,6 +218,8 @@ Both grips held are for the class motions only: while you hold them, and for
 0.4 seconds after you let go, a skill on A only casts (the game does not turn its
 press into a pick-up, a door or a talk), so a motion whose skill sits on A casts
 that skill even next to loot. A button holding Interact still interacts.
+Hands passing the belt with both grips held take no potion. To take two potions
+at once, put each hand at its potion first, then press both grips.
 
 **VR Settings > Interface > Labels > Loot pick** (On by default): with several items on
 the floor, Interact takes the one you point at, not the nearest. Hold your
@@ -867,7 +869,8 @@ Both wheels share one assignment, remembered by item type across restocks and
 sessions. The displayed count includes carried inventory items or tome charges;
 belt items keep their existing potion controls. Stash and cube contents are not
 included. Use follows the native game's restrictions. Identify opens inventory
-for target selection. A long press edits without spending an item. Move the
+for target selection; while it waits for a target the laser ends in the game's
+identify cursor instead of its dot. A long press edits without spending an item. Move the
 pointer away before releasing to cancel a short press. If the item changed,
 ran out, or tracking was lost, the use is discarded rather than retried.
 

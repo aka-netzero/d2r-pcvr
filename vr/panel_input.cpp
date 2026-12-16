@@ -30,6 +30,9 @@ using CanvasSize=uint64_t(*)();
 CanvasSize originalCanvasSize=nullptr;
 bool canvasSizeIn=false;
 std::atomic<bool> tooltipWidthReady{false};
+std::atomic<bool> movieFitReady{false};   // the cinematics' two size calls verified (MovieFitReturns)
+bool movieFitTried=false;
+std::atomic<const volatile uint32_t*> movieVideoWidth{nullptr},movieVideoHeight{nullptr};   // MovieVideoSizeReads' globals
 uintptr_t canvasImageBase=0;
 uint64_t OnCanvasSize(){
     const auto caller=reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -37,6 +40,8 @@ uint64_t OnCanvasSize(){
     if(framevr::panels::CursorBoundsCaller(caller-canvasImageBase)||
        framevr::panels::MonsterClipCaller(caller-canvasImageBase)||
        (tooltipWidthReady.load(std::memory_order_relaxed)&&framevr::panels::TooltipWidthCaller(caller-canvasImageBase)))return framevr::resolution::CursorSize(native);
+    if(movieFitReady.load(std::memory_order_relaxed)&&framevr::panels::MovieFitCaller(caller-canvasImageBase))
+        return framevr::resolution::UiSize(native);   // the film fitted into the interface's band (cinema_screen.h)
     return framevr::panels::UiCanvasCaller(caller-canvasImageBase)?framevr::resolution::UiSize(native):native;
 }
 void InstallCanvasSize() {
@@ -53,6 +58,31 @@ void InstallCanvasSize() {
             tooltipWidthReady.store(true,std::memory_order_relaxed);
             framevr::logging::Write("Frame panels: all 14 tooltip layout/placement width calls verified for VR bounds");
         }
+    }
+    // The cinematics' fit (MovieFitReturns): its own guard, so a build without
+    // these calls keeps the interface's hook. Checked once, the hook in (the
+    // game's code unpacked by then); not verified, the film keeps the window's size.
+    if(canvasSizeIn&&!movieFitTried) {
+        movieFitTried=true;bool verified=true;
+        for(auto address:framevr::panels::MovieFitReturns) {
+            uint8_t call[5]{0xe8};const int32_t delta=int32_t(CanvasSizeRva-address);
+            std::memcpy(call+1,&delta,sizeof delta);
+            if(!d2rsig::Check(address-5,call,sizeof call)){verified=false;break;}
+        }
+        // Where the helper reads the video's size: each a verified mov eax,[rip+disp32], its target from the live displacement.
+        const volatile uint32_t* sizes[2]{};
+        if(verified)for(int i=0;i<2;++i) {
+            const auto rva=framevr::panels::MovieVideoSizeReads[i];
+            constexpr uint8_t mov[2]{0x8b,0x05};
+            if(!d2rsig::Check(rva,mov,sizeof mov)){sizes[0]=sizes[1]=nullptr;break;}
+            const auto at=canvasImageBase+rva;int32_t disp=0;std::memcpy(&disp,reinterpret_cast<const void*>(at+2),sizeof disp);
+            sizes[i]=reinterpret_cast<const volatile uint32_t*>(at+6+int64_t(disp));
+        }
+        if(sizes[0]&&sizes[1]){movieVideoWidth.store(sizes[0]);movieVideoHeight.store(sizes[1]);}
+        if(verified) {
+            movieFitReady.store(true,std::memory_order_relaxed);framevr::resolution::SetMovieFitted(true);
+            framevr::logging::Write("Frame cinema: the game's film is fitted into the VR interface band (both movie size calls verified)");
+        } else framevr::logging::Write("Frame cinema: the movie's size calls differ in this game build; the film keeps the window's size");
     }
     if(canvasSizeIn)return;
     if(!d2rsig::Check(CanvasSizeRva,CanvasSizeSig,sizeof CanvasSizeSig))return;
@@ -114,6 +144,7 @@ std::atomic<bool> ready{false},reported{false};
 // message as it begins (BeginUiMessage), and the mark counts only while the laser owns the pointer.
 std::atomic<bool> dispatchByListener{false},listenerSawPointer{false};
 std::atomic<bool> pointerFocus{false};
+std::atomic<bool> pointerOnControl{false};   // the laser's last pointer update hovered a control that takes the focus
 thread_local bool pointerContext=false;
 thread_local bool bindingContext=false;
 
@@ -307,7 +338,13 @@ void ClearStaleFocus(void* self) {
     uintptr_t hovered=0,focused=0;std::memcpy(&hovered,manager+0x178,8);std::memcpy(&focused,manager+0x190,8);
     bool takes=false;
     if(hovered){auto table=*reinterpret_cast<void***>(hovered);takes=reinterpret_cast<bool(*)(uintptr_t)>(table[0xb0/8])(hovered);}
-    if(!framevr::panels::ClearPointerFocus(framevr::panels::FocusUsesPointer(Owns(),pointerFocus.load()),focused!=0,takes))return;
+    const bool pointer=framevr::panels::FocusUsesPointer(Owns(),pointerFocus.load());
+    if(pointer)pointerOnControl.store(hovered&&takes);
+    // NPC choices and a merchant window's prompts: the laser off every choice leaves the highlighted
+    // choice its focus, so the pad's A confirms what shows highlighted (owner 2026-12-11: a small laser
+    // move made A dismiss the menu, and do nothing at a repair).
+    if(gamestate::LaserConfirmMenu())return;
+    if(!framevr::panels::ClearPointerFocus(pointer,focused!=0,takes))return;
     uintptr_t previous=0;std::memcpy(&previous,manager+0x188,8);
     const uintptr_t none=0;
     if(manager[0x180]) {
@@ -436,7 +473,7 @@ void Typed(uintptr_t extra){
     if(typed.Key(GetTickCount64(),extra)&&lease.Active(GetTickCount64())&&!told.exchange(true))
         framevr::logging::Write("Frame panels: a key typed - the game may take its keyboard layout for text boxes");
 }
-void UseController(){pointerFocus=false;ItemHover(false);}
+void UseController(){pointerFocus=false;pointerOnControl=false;ItemHover(false);}
 void ItemHover(bool active,bool hit,bool dragging){
     if(!active||!hit||dragging)++hoverGeneration;
     tooltipTiming=int(vrsettings::Read().values[framevr::settings::TooltipTiming]);
@@ -478,7 +515,15 @@ bool ControllerReady(){
     RequestMode(1); // native transition; its UI update commits/reloads layouts
     return false;
 }
+bool PointerOnControl(){return Owns()&&pointerFocus.load()&&pointerOnControl.load();}
 void BeginUiMessage(const char* target,const char* command){BeginMessage(target,command);}
+bool MovieVideoSize(uint32_t& width,uint32_t& height) {
+    const auto* w=movieVideoWidth.load();const auto* h=movieVideoHeight.load();
+    if(!w||!h)return false;
+    const uint32_t vw=*w,vh=*h;
+    if(vw<16||vh<16||vw>16384||vh>16384)return false;   // none loaded yet, or not a video's size
+    width=vw;height=vh;return true;
+}
 void Install() {
     InstallImeWatch();
     InstallCanvasSize();

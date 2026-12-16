@@ -10,6 +10,7 @@ bool JournalOnly();
 bool CinemaPlaying();     // a cinematic plays, for the cinema screen ([cinema] enabled): steamvr/cinema_screen.h
 bool OpaqueMenuOpen();
 bool UpperBandMenuOpen();
+bool DeathMenuOpen();
 bool LeatherMenuOpen();   // the tabbed menu (or a cube from it) with no world-opened panel: leather_menu.h
 bool CursorItemHeld();    // an item on the game's cursor, read in the last 600 ms (a drop outside the menu)
 uint64_t CursorItemReadAt();   // when CursorItemHeld's value was read (GetTickCount64)
@@ -29,6 +30,8 @@ bool GoldBoxShown();      // the game's box for an amount of gold (drop / deposi
 bool CloseLeatherMenu();  // queue: close the tabbed menu if only it and its pages are open, the cursor empty
 bool StowLeatherMenu();   // queue: the held menu put away over the left shoulder (any page or dialog; not with an item on the cursor)
 bool NpcChoicesOnly();
+bool VendorPromptOpen(); // a prompt (confirmation, quantity, dialog) over a merchant's trade, repair or gamble window
+bool LaserConfirmMenu(); // NPC choices or a VendorPromptOpen prompt: A clicks the laser's button, else confirms the highlighted one
 bool NpcChoicesRect(int32_t out[4]);
 void ReadNpcChoicesRect(); // UI thread only
 bool JournalRect(int32_t out[4]);

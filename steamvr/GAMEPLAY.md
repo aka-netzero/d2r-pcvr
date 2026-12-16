@@ -457,7 +457,9 @@ distance** is changed. The handheld quest log keeps its left-grip placement.
 ### Cinematics on a screen in the world
 
 The game's cinematics (the logos and the intro, the act videos, the ending, and
-the main menu's Cinematics) play on a flat screen in the world: placed straight
+the main menu's Cinematics) play on a curved screen in the world, like a VR video
+player's (`[cinema] curved=0`: flat; flat anyway where the runtime has no cylinder
+layers or under Wine): placed straight
 ahead at eye height as one starts, 5 m away and 6 m wide (about 62 degrees
 across, the whole film in view; the owner tried 12 m at 3 m on 2026-11-12 and
 found it too big and too close), with the film's own 16:9 shape, black around it, and still while you
@@ -467,12 +469,17 @@ the screen in front of you again. Hold the game's skip button (or press it, as
 the game asks) on the controllers to skip; the laser shows only while pointed at
 the screen, and grabbing does not move it.
 
-D2R draws a cinematic as an interface widget and draws no world meanwhile. The
-movie player is given the game window's real size (movies keep their original
-dimensions, `VR_RESOLUTION.md`), so the film lies at the window's own size in the
-top left of the larger VR picture - a 1920x1080 window: its top left 1920x1080 of
-3072x3072 - and the screen shows exactly that part (it showed the interface's
-16:9 box at first, with the film in its upper left; owner 2026-11-12). Meanwhile: in a game
+D2R draws a cinematic as an interface widget and draws no world meanwhile.
+MoviePlayerWidget fits the film, centred, into the size the engine's canvas query
+gives it. Native, that is the physical window, so the film lay at the window's
+size in the top left of the VR picture and was cut off wherever the window is
+bigger than the picture (owner 2026-12-12: a 2560x1440 window over a 1536x1536
+picture lost the film's right 40%; the game never drew it). The mod answers the
+movie's two size calls with the interface's 16:9 band, as it does the interface
+(`VR_RESOLUTION.md`), so the film fills the band at the top of the picture and the
+screen shows that band. On the curved screen, `width` is the length of the arc
+and the screen's axis stands through your eyes where it was placed, so every part
+of the film is the same distance away; the laser follows the curve. Meanwhile: in a game
 the headset used to show no picture at all while one played (the picture went
 to one eye's slot and the other never came). The mod tells a cinematic from the
 game's own interface messages: `MoviePlayerMessage` `Play` starts one;
@@ -655,7 +662,8 @@ sets the page's rows back to their defaults, with **Undo reset** for 6 seconds.
 | Controls > Vibration | Overall vibration and separate melee, short melee taps, bow draw, bow/throw release, spell, loot/potion/menu and alert strengths; **Feel it** on a row's card |
 | Interface > Wrist | Life and mana location and tilt, skill cooldowns between the orbs, map and compass location, map view (Isometric, Top-down, Full map or Full top-down), turning the map with you, buffs and companions |
 | Interface > Menus | Menu distance with **Hold menu** beside it (Leather by default: the tabbed menu on a hide in your left hand; Menu only: no hide; Off) and item details delay |
-| Interface > Labels | Loot name size with **Loot pick** beside it, weak monster bars, and loot beams with their rarity filter |
+| Interface > Labels | Loot name size with **Loot pick** beside it and health bars |
+| Interface > Loot beams | Rarity, rune, magic-find and base filters, including tiers and Runewords only |
 | Interface > Outlines | The aimed monster's outline: its strength, which hands show it, and each hand's outline color (By range or one color, shown as a swatch) |
 | Interface > Warnings | The low life and mana alert, heartbeat, blood on the visor and wiping it, and Arcane Decay's low mana warning with its fade, starting level and strength |
 | Graphics > Performance | Eyes drawn per frame (Both / One by turns, One by turns by default), render resolution (Headset size by default), lower detail at edges (Off / Fixed / Eye tracked) and its edge detail reduction, terrain and scenery distances with **Big objects** beside Scenery distance (600 by default). Under them, the readout: the actual VR source size, a Defer GPU wait button while frames wait for the GPU, warnings while the game's Vertical Sync is on or its anti-aliasing is not FXAA, each second's frame rate and where the frame's time goes, whether the CPU's part fits the headset's frame, and the game's own graphics options |
@@ -2770,7 +2778,7 @@ recoloured.
 - Hidden while a menu is open, like the landing circles, and never drawn over
   item names, labels or chat left in the picture.
 
-**VR Settings > Interface > Labels > Loot beams**: its slider sets how bright the beams
+**VR Settings > Interface > Loot beams**: its slider sets how bright the beams
 are, pillar and floor glow alike, from 10% to 100% (the default). Its **Filter**
 button opens a card of four switches, **Unique**, **Set**, **Rare** and
 **Runes**, all On by default, and the row's line names the ones that are On.
@@ -2787,7 +2795,7 @@ the inventory (see DEVELOPMENT_SCENARIOS.md); drop them.
 | `beams_unique`, `beams_set`, `beams_rare`, `beams_runes` | `1` | The four VR Settings switches. |
 | `beams_brightness` | `100` | The VR Settings slider, `10` to `100` (%). |
 | `beams` | `1` | `0` = no loot beams at all (read at start; not in the menu). |
-| `beams_runes` | `1` | 0 = Off, 1 = High (chosen rune through Zod), 2 = All (El through Zod). Choose in Labels > Loot beams > Filter. |
+| `beams_runes` | `1` | 0 = Off, 1 = High (chosen rune through Zod), 2 = All (El through Zod). Choose in Loot beams > Filter. |
 
 ## Aim with your eyes
 
