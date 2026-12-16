@@ -146,6 +146,7 @@
 #include "../vr/collection_tooltip_provider.h"
 #include "../vr/screenshot.h"
 #include "vr_keyboard.h"
+#include "task_gpu.h"
 #include "wrist_chat.h"
 #include "wrist_chat_ui.h"
 #include "../vr/wrist_chat_native.h"
@@ -3813,7 +3814,7 @@ void MenuPointer(const menus::Pad& controls) {
     const bool parkJump=park.jump;
     static bool pointerParkTold=false;
     if(parkPointer&&!pointerParkTold){pointerParkTold=true;Say("Frame panels: multiplayer panel - the game's pointer stays where the laser last clicked (passing over a button would take a box's focus)");}
-    int fieldX=-1,fieldY=-1;
+    int fieldX=-1,fieldY=-1,fieldWinX=-1,fieldWinY=-1;
     if(active&&pointerHit&&!onButton&&!dropOwns&&!handClicking) {
         RECT client{};
         if(GetClientRect(gameWindow,&client)) {
@@ -3821,6 +3822,7 @@ void MenuPointer(const menus::Pad& controls) {
             if(!spatialMode&&cinemaMode)cinema::ToFrame(hit.u,hit.v,flat.band,width,height,native.x,native.y);   // the band's point in the frame
             if(spatialMode&&!journal::Pixel({uiCrop[0],uiCrop[1],uiCrop[2],uiCrop[3]},hit.u,hit.v,uiWidth,uiHeight,native))pointerHit=false;
             fieldX=int(native.x*int(spatialMode?uiWidth:width));fieldY=int(native.y*int(spatialMode?uiHeight:height));
+            fieldWinX=int(native.x*client.right);fieldWinY=int(native.y*client.bottom);   // local fix: the same click in window pixels
             POINT pixel{LONG(native.x*(client.right-1)),LONG(native.y*(client.bottom-1))};
             if(pointerHit&&ClientToScreen(gameWindow,&pixel))
                 pointerHit=!park.move||SetCursorPos(pixel.x,pixel.y)!=FALSE;   // parked: the dot shows, the game's pointer stays
@@ -3984,7 +3986,7 @@ void MenuPointer(const menus::Pad& controls) {
         if(edges.press[i]) {
             INPUT down{};down.type=INPUT_MOUSE;down.mi.dwFlags=i?MOUSEEVENTF_RIGHTDOWN:MOUSEEVENTF_LEFTDOWN;
             held=SendInput(1,&down,sizeof down)==1;
-            if(held&&!i&&keyboardDigits&&fieldX>=0)gamestate::MultiplayerField(fieldX,fieldY);
+            if(held&&!i&&keyboardDigits&&fieldX>=0)gamestate::MultiplayerField(fieldX,fieldY,fieldWinX,fieldWinY);
             if(!held)panelMouse.down[i]=false;
         }
     }
@@ -10137,6 +10139,7 @@ void Register(LogFn log,PanelFn panel,PanelFn world,PanelFn toggle) {
     reshade::register_event<reshade::addon_event::create_pipeline>(&PipelineCreating);
     reshade::register_event<reshade::addon_event::init_pipeline>(&PipelineCreated);
     foveation::Register(log);
+    taskgpu::Register(log);   // local: [debug] task_gpu
     effectslayer::Register(log);
     resolution::Register(log);
     registered=true;Say("Frame OpenXR: registered D3D12 capture; awaiting game Present");

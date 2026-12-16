@@ -29,6 +29,7 @@
 #endif
 #include "pcvr_mod_layout.h"
 #include "../steamvr/profile.h"
+#include "../steamvr/task_gpu.h"
 #include "../steamvr/setup_generation.h"
 #include "../steamvr/resource_descriptions.h"
 #include "../steamvr/vr_settings.h"
@@ -77,6 +78,7 @@
 #include <unordered_set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <shlobj.h>
@@ -125,7 +127,7 @@ namespace gamestate { bool StashButtonsShown(); }   // the stash panel is up (st
 namespace nativeui { uint32_t DesktopPoseUnit(uint64_t session); }
 namespace gamestate { bool ToggleMenus(); }
 namespace gamestate { uint32_t MenuEpoch(); }
-namespace gamestate { void Init(const D2RL::PluginContext* ctx); void Tick(); uint32_t WeaponClass(); uint32_t WeaponSet(); uint32_t WeaponType(); uint32_t HandsHeld(); uint32_t TwoHanded(); uint32_t WeaponHand(); uint32_t HandsKey(); bool MenuOpen(); int ObjectLight(uint32_t txt, uint32_t mode, float rgb[3]); uint64_t LocalPlayer(); void SetViewMode(uint32_t mode); bool AutoMapOpen(); bool SetAutoMap(bool open); void PollPlate(); bool PlateRect(int32_t out[4]); }
+namespace gamestate { void Init(const D2RL::PluginContext* ctx); void Tick(); void SetChatShift(int units); uint32_t WeaponClass(); uint32_t WeaponSet(); uint32_t WeaponType(); uint32_t HandsHeld(); uint32_t TwoHanded(); uint32_t WeaponHand(); uint32_t HandsKey(); bool MenuOpen(); int ObjectLight(uint32_t txt, uint32_t mode, float rgb[3]); uint64_t LocalPlayer(); void SetViewMode(uint32_t mode); bool AutoMapOpen(); bool SetAutoMap(bool open); void PollPlate(); bool PlateRect(int32_t out[4]); }
 namespace gamestate {bool LeftShield();}
 #ifdef D2RVR_NATIVE_OPENXR
 #include "dual_wield.h"
@@ -1205,6 +1207,7 @@ void DrawSamplerSetting(unsigned request, float seconds, const wchar_t* tasks, c
 void LoadSettings() {
     #ifdef D2RVR_NATIVE_OPENXR
     framevr::profile::Request(GetPrivateProfileIntW(L"debug",L"profile_capture",0,g_iniPath));
+    taskgpu::Request(GetPrivateProfileIntW(L"debug",L"task_gpu",0,g_iniPath),GetPrivateProfileIntW(L"debug",L"task_gpu_pairs",360,g_iniPath));   // local: steamvr/task_gpu.h
     billboards::ConfigurePortalCenters(IniB(L"debug",L"portal_centers",true));
     billboards::ConfigureBoneArmorHeight(IniF(L"render",L"bone_armor_height",-1));   // missing: default, just above the floor
     framevr::profile::ConfigureGpu(IniB(L"debug",L"profile_gpu",true));
@@ -1494,6 +1497,7 @@ void LoadSettings() {
     g_set.bigRadius.store(farobjects::Normalize(IniF(L"render", L"big_radius", framevr::settings::Definitions[framevr::settings::BigObjectDistance].defaultValue)));
     g_set.mouseLook.store(IniB(L"input", L"mouse_look", false));
     g_set.hudHide.store(std::clamp((int)IniF(L"hud", L"hide", 0.0f), 0, 2));
+    gamestate::SetChatShift(std::clamp((int)IniF(L"hud", L"chat_shift", 600.0f), -2000, 3000));   // local fix: the message log off the lens's left edge
     hud::SetHide(g_set.hudHide.load());
     g_set.hudMap.store(std::clamp((int)IniF(L"hud", L"map", 0.0f), 0, 1));
     hud::SetMapMode(g_set.hudMap.load());
@@ -7934,7 +7938,7 @@ void ApplyBackgroundSleep() {
     const bool want = g_set.bgFullSpeed.load();
     int done = 0;
     for (uint64_t rva : kSites) {
-        if (Matches(rva, want ? kZero : kTen, 5) || Matches(rva, kNops, 5)) { ++done; continue; }
+        if (Matches(rva, kNops, 5) || Matches(rva, want ? kZero : kTen, 5)) { ++done; continue; }   // local: NOPs first - the loader logs each failed check as an error
         if (Matches(rva, want ? kTen : kZero, 5) && d2rsig::Patch(rva, want ? kTen : kZero, 5, want ? kZero : kTen, 5)) ++done;
     }
     const int state = done == 2 ? (want ? 1 : 0) : 2;
@@ -8170,9 +8174,9 @@ uintptr_t DrawTurn(int a, bool continued) {
     SetEye(eye);
     framevr::BeginEye(eye);
     d2rcam::Refresh();
-    framevr::drawsampler::EnterPass(eye);
+    framevr::drawsampler::EnterPass(eye); taskgpu::SetEye(eye);
     const uintptr_t r = OrigDrawGameScreen(a);
-    framevr::drawsampler::LeavePass();
+    framevr::drawsampler::LeavePass(); taskgpu::SetEye(-1); if (eye == 1) taskgpu::EndPair();
     const double t1 = pairtime::UsNow();
     framevr::EndPair();
     const double ended = pairtime::UsNow();
@@ -8375,14 +8379,14 @@ uintptr_t HookDrawGameScreen(int a) {
 #endif
     d2rcam::Refresh();
 #ifdef D2RVR_NATIVE_OPENXR
-    framevr::drawsampler::EnterPass(0);
+    framevr::drawsampler::EnterPass(0); taskgpu::SetEye(0);
 #endif
     gamepatches::EyePass(gamepatches::Pass::First);    // [game_patches] shadows_once, cull_once, present_once: the first of this frame's two draws
     if (replay) gamepatches::KeepPresent();            // a replayed right eye is not a second draw: this pass's present is the pair's
     const uintptr_t leftR = OrigDrawGameScreen(a);
     gamepatches::EyePass(gamepatches::Pass::Alone);
 #ifdef D2RVR_NATIVE_OPENXR
-    framevr::drawsampler::LeavePass();
+    framevr::drawsampler::LeavePass(); taskgpu::SetEye(-1);
 #endif
     const double t1 = pairtime::UsNow();
 #ifdef D2RVR_NATIVE_OPENXR
@@ -8413,13 +8417,13 @@ uintptr_t HookDrawGameScreen(int a) {
     const bool replayed = false;
 #endif
 #ifdef D2RVR_NATIVE_OPENXR
-    if (!replayed) framevr::drawsampler::EnterPass(1);
+    if (!replayed) { framevr::drawsampler::EnterPass(1); taskgpu::SetEye(1); }
 #endif
     if (!replayed) gamepatches::EyePass(gamepatches::Pass::Second);   // the same game frame drawn again: what the first left may be kept
     const uintptr_t r = replayed ? leftR : OrigDrawGameScreen(a);
     gamepatches::EyePass(gamepatches::Pass::Alone);
 #ifdef D2RVR_NATIVE_OPENXR
-    framevr::drawsampler::LeavePass();
+    framevr::drawsampler::LeavePass(); taskgpu::SetEye(-1); taskgpu::EndPair();
 #endif
     *dt = keep; *rawDt = keepRaw;
     const double t2 = pairtime::UsNow();
@@ -9539,6 +9543,20 @@ void DrawSamplerSetting(unsigned request, float seconds, const wchar_t* tasks, c
     // The render tasks' times: the hooks on the game's task runner and drain go in with the first capture
     // asked for (a session without one never has them); what could not be hooked is said in the report.
     options.tasksNote = rendertasks::Install();
+    // Local fix (2026-12-15): at the game's start the render code is not decrypted yet (D2R.exe is packed; the bytes
+    // appear once that code first runs), so the check above fails although this build has the same code at the same
+    // place (the sampler's stacks show the drain, 0xF1BD50). Try again every half second for 10 minutes.
+    if (!options.tasksNote.empty()) {
+        static std::atomic<bool> retrying{false};
+        if (!retrying.exchange(true))
+            std::thread([] {
+                for (int i = 0; i < 1200; ++i) {
+                    Sleep(500);
+                    if (rendertasks::Install().empty()) { Log("Frame draw sampler: render task hooks in on a later try (the game's render code was not decrypted at start)"); break; }
+                }
+                retrying = false;
+            }).detach();
+    }
     for (const wchar_t* c = tasks; c && *c; ++c) options.watch += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';   // task names are plain text
     {   // draw_sampler_watch: the game functions tabulated whatever their rank
         std::string list;

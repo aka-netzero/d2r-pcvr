@@ -1,0 +1,275 @@
+// [debug] task_gpu: see task_gpu.h.
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#include <algorithm>
+#include <string>
+#include <cstdio>
+#include <cstring>
+#include <reshade.hpp>
+#include "MinHook.h"
+#include "memory.h"
+#include "task_gpu.h"
+
+namespace taskgpu {
+namespace {
+using Microsoft::WRL::ComPtr;
+using namespace reshade::api;
+
+constexpr uint32_t Slots = 4096;        // lists in flight: two timestamps each
+constexpr uint32_t Lag = 8;             // pairs before a list's timestamps are read
+constexpr int MaxTasks = 32;
+
+void (*logger)(const char*) = nullptr;
+void Say(const char* s) { if (logger) logger(s); }
+
+std::atomic<bool> active{false};        // a capture runs: lists are timed
+std::atomic<int> eyeNow{-1};
+thread_local int t_task = -1;
+
+// The GPU side, made from the first timed list's device.
+std::mutex setupMutex;
+ComPtr<ID3D12QueryHeap> heap;
+ComPtr<ID3D12Resource> readback;
+const uint64_t* stamps = nullptr;       // the readback buffer, mapped for good
+double msPerTick = 0;
+std::atomic<bool> ready{false}, failed{false};
+
+struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; };
+SlotInfo info[Slots];                   // state: 0 free, 1 started, 2 closed (resolve recorded)
+std::atomic<uint32_t> nextSlot{0};
+std::atomic<uint32_t> pairNow{0};
+
+std::mutex listMutex;
+std::unordered_map<ID3D12GraphicsCommandList*, uint32_t> open;   // a list between its Reset and Close -> slot
+std::unordered_map<ID3D12GraphicsCommandList*, uint32_t> closedTagged;   // closed with timestamps, not yet seen submitted
+
+char names[MaxTasks][64] = {};
+// The sums: [eye][task] in ms, and lists.
+double sumMs[2][MaxTasks] = {}; uint32_t lists[2][MaxTasks] = {};
+uint32_t pairsCaptured = 0, remaining = 0;
+std::atomic<uint32_t> drain{0}, dropped{0};
+std::atomic<uint32_t> nReset{0}, nNoEye{0}, nType{0}, nStart{0}, nCloseCalls{0}, nCloseMatched{0}, nOk{0}, nZero{0}, nBad{0}, nStale{0};
+std::atomic<uint32_t> nExecAll{0}, nExecTagged{0}, nExecQ[4]{}, nZeroA{0}, nZeroB{0}, nReclosed{0};
+
+using CloseFn = HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
+CloseFn originalClose = nullptr;
+std::atomic<bool> closeHooked{false};
+
+bool Setup(ID3D12GraphicsCommandList* list) {
+    if (ready.load()) return true;
+    if (failed.load()) return false;
+    std::lock_guard lock(setupMutex);
+    if (ready.load()) return true;
+    ComPtr<ID3D12Device> device;
+    bool ok = SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device)));
+    D3D12_QUERY_HEAP_DESC q{}; q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count = Slots * 2 + 2;
+    if (ok) ok = SUCCEEDED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&heap)));
+    if (ok) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{}; rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = (Slots * 2 + 2) * sizeof(uint64_t);
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ok = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+    }
+    void* mapped = nullptr;
+    if (ok) ok = SUCCEEDED(readback->Map(0, nullptr, &mapped));
+    if (ok) {   // the tick rate: a direct queue of our own, asked once
+        ComPtr<ID3D12CommandQueue> queue; D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        UINT64 frequency = 0;
+        ok = SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) && SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && frequency;
+        if (ok) msPerTick = 1000.0 / double(frequency);
+        if (ok) {   // self-test: two timestamps on our own queue, resolved to the readback buffer and waited for
+            ComPtr<ID3D12CommandAllocator> alloc; ComPtr<ID3D12GraphicsCommandList> test; ComPtr<ID3D12Fence> fence;
+            bool t = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
+                     SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&test))) &&
+                     SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+            if (t) {
+                test->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, Slots * 2);
+                test->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, Slots * 2 + 1);
+                test->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, Slots * 2, 2, readback.Get(), uint64_t(Slots) * 2 * sizeof(uint64_t));
+                t = SUCCEEDED(test->Close());
+            }
+            if (t) { ID3D12CommandList* l[] = {test.Get()}; queue->ExecuteCommandLists(1, l); t = SUCCEEDED(queue->Signal(fence.Get(), 1)); }
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (t && ev && fence->GetCompletedValue() < 1 && SUCCEEDED(fence->SetEventOnCompletion(1, ev))) WaitForSingleObject(ev, 2000);
+            if (ev) CloseHandle(ev);
+            const uint64_t* s = static_cast<const uint64_t*>(mapped) + Slots * 2;
+            char line[200]; std::snprintf(line, sizeof line, "Frame task GPU: self-test on our own queue: %s - timestamps %llu, %llu", t ? "ran" : "could not run",
+                (unsigned long long)s[0], (unsigned long long)s[1]); Say(line);
+        }
+    }
+    if (ok) {   // the list's Close: the end timestamp goes in just before it
+        void** table = *reinterpret_cast<void***>(list);
+        void* close = table[9];   // IUnknown 3, ID3D12Object 4, GetDevice, GetType, then Close
+        const MH_STATUS created = MH_CreateHook(close, reinterpret_cast<void*>(+[](ID3D12GraphicsCommandList* self) -> HRESULT {
+            if (active.load(std::memory_order_relaxed) || drain.load(std::memory_order_relaxed)) {
+                nCloseCalls.fetch_add(1, std::memory_order_relaxed);
+                uint32_t slot = UINT32_MAX;
+                { std::lock_guard lock(listMutex); auto it = open.find(self); if (it != open.end()) { slot = it->second; open.erase(it); if (!closedTagged.emplace(self, slot).second) { ++nReclosed; closedTagged[self] = slot; } } }
+                if (slot != UINT32_MAX) {
+                    self->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+                    self->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, readback.Get(), uint64_t(slot) * 2 * sizeof(uint64_t));
+                    info[slot].state.store(2, std::memory_order_release); nCloseMatched.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            return originalClose(self);
+        }), reinterpret_cast<void**>(&originalClose));
+        ok = (created == MH_OK || created == MH_ERROR_ALREADY_CREATED) && MH_EnableHook(close) == MH_OK;
+        closeHooked = ok;
+    }
+    if (!ok) { failed = true; Say("Frame task GPU: could not set up the GPU timestamps (query heap, readback or the list's Close hook): no task GPU times"); return false; }
+    stamps = static_cast<const uint64_t*>(mapped);
+    ready = true;
+    char line[160]; std::snprintf(line, sizeof line, "Frame task GPU: timestamps ready (%u lists in flight, %.3f ns a tick)", Slots, msPerTick * 1e6); Say(line);
+    return true;
+}
+
+// A list a render task resets, or first records into (the game may reset its lists on the draw thread before the
+// tasks run): its start timestamp, once until it is closed. The thread's last tagged list is remembered, so the
+// many draws after the first cost one compare.
+thread_local ID3D12GraphicsCommandList* t_tagged = nullptr;
+void Tag(command_list* cl, bool reset) {
+    if (!active.load(std::memory_order_relaxed) || t_task < 0 || failed.load()) return;
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
+    if (!list || (!reset && list == t_tagged)) return;
+    t_tagged = list;
+    if (!reset) { std::lock_guard lock(listMutex); if (open.count(list)) return; }   // tagged already (by another thread's draw)
+    nReset.fetch_add(1, std::memory_order_relaxed);
+    const D3D12_COMMAND_LIST_TYPE type = list->GetType();
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) { nType.fetch_add(1); return; }
+    if (!Setup(list)) return;
+    const int eye = eyeNow.load(std::memory_order_relaxed);
+    if (eye < 0) { nNoEye.fetch_add(1); return; }
+    uint32_t slot = nextSlot.fetch_add(1) % Slots;
+    uint32_t expected = 0;
+    if (!info[slot].state.compare_exchange_strong(expected, 1)) { ++dropped; return; }   // still in flight: skip this list
+    info[slot].pair = pairNow.load(); info[slot].task = int8_t(t_task); info[slot].eye = int8_t(eye);
+    { std::lock_guard lock(listMutex); open[list] = slot; }
+    list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2); nStart.fetch_add(1);
+}
+
+void OnReset(command_list* cl) { Tag(cl, true); }
+void OnExecute(command_queue* q, command_list* cl) {
+    if (!active.load(std::memory_order_relaxed) && !drain.load(std::memory_order_relaxed)) return;
+    nExecAll.fetch_add(1, std::memory_order_relaxed);
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
+    bool tagged = false;
+    { std::lock_guard lock(listMutex); tagged = closedTagged.erase(list) > 0; }
+    if (!tagged) return;
+    ++nExecTagged;
+    const uint32_t t = uint32_t(reinterpret_cast<ID3D12CommandQueue*>(q->get_native())->GetDesc().Type);
+    ++nExecQ[t < 4 ? t : 3];
+}
+void OnPipeline(command_list* cl, pipeline_stage, pipeline) { Tag(cl, false); }
+bool OnBeginPass(command_list* cl, uint32_t, const render_pass_render_target_desc*, const render_pass_depth_stencil_desc*, render_pass_flags) { Tag(cl, false); return false; }
+bool OnDraw(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) { Tag(cl, false); return false; }
+bool OnDrawIndexed(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Tag(cl, false); return false; }
+bool OnDispatch(command_list* cl, uint32_t, uint32_t, uint32_t) { Tag(cl, false); return false; }
+
+void Harvest(bool all) {
+    if (!ready.load()) return;
+    const uint32_t now = pairNow.load();
+    void* fresh = nullptr; D3D12_RANGE whole{0, SIZE_T(Slots) * 2 * sizeof(uint64_t)}, none{0, 0};
+    if (FAILED(readback->Map(0, &whole, &fresh)) || !fresh) return;   // re-mapped each read: the CPU sees what the GPU wrote
+    const uint64_t* stamps = static_cast<const uint64_t*>(fresh);
+    struct Unmap { ID3D12Resource* r; D3D12_RANGE* n; ~Unmap() { r->Unmap(0, n); } } unmap{readback.Get(), &none};
+    for (uint32_t s = 0; s < Slots; ++s) {
+        SlotInfo& i = info[s];
+        const uint32_t st = i.state.load(std::memory_order_acquire);
+        if (!st || (!all && now - i.pair < Lag)) continue;
+        if (st == 2 && i.task >= 0 && i.task < MaxTasks && (i.eye == 0 || i.eye == 1)) {
+            const uint64_t a = stamps[s * 2], b = stamps[s * 2 + 1];
+            if (a && b > a && double(b - a) * msPerTick < 200.0) { sumMs[i.eye][i.task] += double(b - a) * msPerTick; ++lists[i.eye][i.task]; ++nOk; }
+            else if (!a || !b) { ++nZero; if (!a) ++nZeroA; if (!b) ++nZeroB; } else ++nBad;
+        }
+        if (st == 1 && now - i.pair > 4 * Lag) ++nStale;
+        if (st == 2 || now - i.pair > 4 * Lag) i.state.store(0, std::memory_order_release);   // read, or never closed
+    }
+}
+
+void Report() {
+    char line[300];
+    std::snprintf(line, sizeof line, "Frame task GPU: %u pairs; GPU ms a pair from the start to the end of each task's lists (spans on other queues overlap); %u lists not timed (ring full)",
+                  pairsCaptured, dropped.load());
+    Say(line);
+    std::snprintf(line, sizeof line, "Frame task GPU: lists reset in a task %u (copy/bundle %u, between passes %u), timed %u; Close calls %u, matched %u; read %u ok, %u zero, %u bad, %u never closed",
+                  nReset.load(), nType.load(), nNoEye.load(), nStart.load(), nCloseCalls.load(), nCloseMatched.load(), nOk.load(), nZero.load(), nBad.load(), nStale.load());
+    Say(line);
+    std::snprintf(line, sizeof line, "Frame task GPU: lists submitted %u, of them timed %u (direct %u, bundle %u, compute %u, copy %u); timed lists closed twice before a submit %u; zero start %u, zero end %u; still unsubmitted %zu",
+                  nExecAll.load(), nExecTagged.load(), nExecQ[0].load(), nExecQ[1].load(), nExecQ[2].load(), nExecQ[3].load(), nReclosed.load(), nZeroA.load(), nZeroB.load(), closedTagged.size());
+    Say(line);
+    std::vector<int> order;
+    for (int t = 0; t < MaxTasks; ++t) if (lists[0][t] || lists[1][t]) order.push_back(t);
+    std::sort(order.begin(), order.end(), [](int a, int b) { return sumMs[0][a] + sumMs[1][a] > sumMs[0][b] + sumMs[1][b]; });
+    double total[2] = {};
+    for (int t : order) {
+        const double l = pairsCaptured ? sumMs[0][t] / pairsCaptured : 0, r = pairsCaptured ? sumMs[1][t] / pairsCaptured : 0;
+        total[0] += l; total[1] += r;
+        std::snprintf(line, sizeof line, "Frame task GPU: %-44s left %6.3f ms (%4.1f lists)  right %6.3f ms (%4.1f lists)  left-right %+6.3f",
+                      names[t][0] ? names[t] : ("task " + std::to_string(t)).c_str(), l, pairsCaptured ? double(lists[0][t]) / pairsCaptured : 0,
+                      r, pairsCaptured ? double(lists[1][t]) / pairsCaptured : 0, l - r);
+        Say(line);
+    }
+    std::snprintf(line, sizeof line, "Frame task GPU: sum of the tasks' spans: left %.3f ms, right %.3f ms (lists outside the render tasks are not in these)", total[0], total[1]);
+    Say(line);
+}
+std::once_flag registered;
+}  // namespace
+
+void Register(void (*log)(const char*)) {
+    logger = log;
+    Say("Frame local build: " __DATE__ " " __TIME__ " (matched with other builds by [d2rl] match, vr/pcvr_netmatch.toml)");
+    std::call_once(registered, [] {
+        reshade::register_event<reshade::addon_event::reset_command_list>(&OnReset);
+        reshade::register_event<reshade::addon_event::execute_command_list>(&OnExecute);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(&OnPipeline);
+        reshade::register_event<reshade::addon_event::begin_render_pass>(&OnBeginPass);
+        reshade::register_event<reshade::addon_event::draw>(&OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::dispatch>(&OnDispatch);
+    });
+}
+void Request(unsigned request, unsigned pairs) {
+    static unsigned last = 0;
+    if (request == last) return;
+    last = request;
+    if (!request) { active = false; return; }
+    std::memset(sumMs, 0, sizeof sumMs); std::memset(lists, 0, sizeof lists);
+    pairsCaptured = 0; dropped = 0; remaining = pairs ? pairs : 360; drain = 0;
+    for (auto* c : {&nReset, &nNoEye, &nType, &nStart, &nCloseCalls, &nCloseMatched, &nOk, &nZero, &nBad, &nStale, &nExecAll, &nExecTagged, &nExecQ[0], &nExecQ[1], &nExecQ[2], &nExecQ[3], &nZeroA, &nZeroB, &nReclosed}) c->store(0);
+    active = true;
+    char line[160]; std::snprintf(line, sizeof line, "Frame task GPU: capture of %u pairs asked ([debug] task_gpu=%u); the render task hooks must be in ([debug] draw_sampler)", remaining, request);
+    Say(line);
+}
+bool Active() noexcept { return active.load(std::memory_order_relaxed); }
+void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
+    if (index >= MaxTasks) { t_task = -1; return; }
+    t_task = index; t_tagged = nullptr;
+    if (!names[index][0] && namePointer > 0x10000) {
+        char buffer[64] = {};
+        if (framevr::ReadMemory(buffer, reinterpret_cast<const void*>(uintptr_t(namePointer)), sizeof buffer - 1)) {
+            buffer[63] = 0;
+            for (char& c : buffer) if (c && (c < 0x20 || c > 0x7e)) c = '?';
+            std::memcpy(names[index], buffer, sizeof buffer);
+        }
+    }
+}
+void TaskLeave() noexcept { t_task = -1; t_tagged = nullptr; }
+void SetEye(int eye) noexcept { eyeNow.store(eye, std::memory_order_relaxed); }
+void EndPair() noexcept {
+    pairNow.fetch_add(1);
+    if (active.load()) {
+        Harvest(false);
+        if (ready.load()) ++pairsCaptured;
+        if (ready.load() && remaining && !--remaining) { active = false; drain = Lag + 2; }
+    } else if (drain) {
+        Harvest(false);
+        if (!--drain) { Harvest(true); Report(); }
+    }
+}
+
+}  // namespace taskgpu

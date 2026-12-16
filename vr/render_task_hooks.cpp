@@ -15,6 +15,7 @@
 #include "memory.h"
 #include "logging.h"
 #include "../steamvr/draw_sampler_capture.h"
+#include "../steamvr/task_gpu.h"
 
 namespace rendertasks {
 namespace {
@@ -40,7 +41,7 @@ inline Fn Original(Fn& published) noexcept {
     return call;
 }
 
-uintptr_t Run(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
+uintptr_t RunTimed(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
     const Fn call = Original(originalRun);
     if (!tasks::Armed()) return call(job, b, c, d);
     tasks::Open open = tasks::Begin();
@@ -60,6 +61,23 @@ uintptr_t Run(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
     open.start = tasks::Now();   // the reads above are not the task's time
     const uintptr_t result = call(job, b, c, d);
     tasks::End(open, What::Task, index, name);
+    return result;
+}
+// Local addition ([debug] task_gpu, steamvr/task_gpu.h): which task this thread is in while it runs, for the GPU
+// timestamps on the lists it records. Off: one flag test.
+uintptr_t Run(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
+    if (!taskgpu::Active()) return RunTimed(job, b, c, d);
+    uint64_t pair[2] = {}, name = 0;
+    uint8_t index = 255;
+    if (framevr::ReadMemory(pair, reinterpret_cast<const void*>(job), sizeof pair) && pair[0] < MaxTasks) {
+        index = uint8_t(pair[0]);
+        if (names.load(std::memory_order_relaxed) && pair[1] > 0x10000 &&
+            !framevr::ReadMemory(&name, reinterpret_cast<const void*>(uintptr_t(pair[1] + pair[0] * SlotSize + NameOffset)), sizeof name))
+            name = 0;
+    }
+    taskgpu::TaskEnter(index, name);
+    const uintptr_t result = RunTimed(job, b, c, d);
+    taskgpu::TaskLeave();
     return result;
 }
 

@@ -397,8 +397,29 @@ bool OnRequest(int method) {
     if(method==0&&Preserve()){Report();return false;}
     return originalRequest(method);
 }
+// Local fix (2026-12-15, game 3.4.95041 + D2RLoader 1.4.1): the multiplayer panel's text boxes lost the focus
+// ~30 ms after every laser click - the layout went to KB/M for the box, then a controller request (method 1)
+// came straight back through here and the box lost the focus, so the VR keyboard had nothing to type into.
+// While a text panel is open, keep the KB/M layout: refuse the switch back to the controller layout.
+// Each request is logged (rate-limited) with its caller, to confirm who asks.
+void LogTransition(void* caller,int method,bool refused) {
+    static std::atomic<int> told{0};
+    if(told.fetch_add(1)>=60)return;
+    HMODULE from=nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,static_cast<LPCWSTR>(caller),&from);
+    wchar_t name[MAX_PATH]{};if(from)GetModuleFileNameW(from,name,MAX_PATH);
+    const wchar_t* base=wcsrchr(name,L'\\');
+    char line[300];
+    snprintf(line,sizeof line,"Frame panels: layout transition method=%d (%s) from %ls+0x%llx; text panel=%d text focus=%d -> %s",
+        method,method==0?"KB/M":"controller",base?base+1:(*name?name:L"unknown"),
+        (unsigned long long)(reinterpret_cast<uintptr_t>(caller)-reinterpret_cast<uintptr_t>(from)),
+        int(gamestate::KeyboardText()),textFocus.load(),refused?"REFUSED (keeping KB/M for the text box)":"allowed");
+    framevr::logging::Write(line);
+}
 bool OnTransition(void* root,int method) {
-    if(method==0&&Preserve()){Report();return false;}
+    void* caller=_ReturnAddress();
+    if(method==0&&Preserve()){Report();LogTransition(caller,method,true);return false;}
+    LogTransition(caller,method,false);
     return originalTransition(root,method);
 }
 // The layout request: the game's own (RequestRva), or as it does it when D2RLoader replaced it (TransitionRva).
