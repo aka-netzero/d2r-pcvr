@@ -66,7 +66,7 @@ The check is a safety net, not a guarantee: it only knows what `netcompat` tells
 - Windows 10 or 11, 64-bit.
 - [Git for Windows](https://git-scm.com/download/win).
 - Windows PowerShell 5.1, which comes with Windows.
-- Internet for the first setup, and a few GB of disk for the toolchain in `deps/` and the build in
+- Internet for the first setup, and about 2 GB of disk: 1.2 GB for the toolchain in `deps/`, 300 MB for the build in
   `build-frame/`.
 - To test in game: D2R (Steam or Battle.net) with the official D2R VR installed, and a PC VR
   headset with SteamVR or another OpenXR runtime.
