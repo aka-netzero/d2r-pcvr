@@ -24,7 +24,7 @@ bool KeyboardShown();     // a text box on screen, so the VR keyboard (vr_keyboa
                           // picked (the name box), or D2RLoader's multiplayer panel open (KeyboardText)
 bool KeyboardText();      // that keyboard is the multiplayer panel's (digits, . : and a space), not the name's
 uint32_t KeyboardEpoch(); // changes each time a box comes up anew (a closed keyboard comes back)
-void MultiplayerField(int x,int y);
+void MultiplayerField(int x,int y,int altX=-1,int altY=-1);
 int MultiplayerFocus(); // -1 none, -2 older loader
 uint32_t MultiplayerFocusEpoch();
 bool CollectionTabOnBar();   // the prepared layout's sixth (Collection) tab is on the stash bar

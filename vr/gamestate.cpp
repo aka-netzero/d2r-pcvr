@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <climits>
 #include <cstring>
 #include <set>
 #include <string>
@@ -366,7 +367,7 @@ std::atomic<bool> g_goldBox{false};   // the game's box for an amount of gold (D
 std::atomic<bool> g_stoneMenu{false}, g_optionsBack{false};
 std::atomic<bool> g_frontSettings{false}, g_frontOver{false}, g_frontMultiplayer{false};
 std::atomic<uint32_t> g_keyboardEpoch{0},g_fieldEpoch{0};
-std::atomic<int> g_field{-1}; std::atomic<bool> g_scanPending{false};
+std::atomic<int> g_field{-1}; std::atomic<bool> g_scanPending{false}; std::atomic<uint32_t> g_fieldAlt{0};
 std::atomic<uint32_t> g_panelChanges{0};   // every panel opened or closed (leather::Back)
 std::atomic<bool> g_npcChoices{false};
 std::atomic<bool> g_vendorPrompt{false};   // a prompt over a merchant's window (VendorPromptOpen)
@@ -1469,8 +1470,53 @@ void Init(const PluginContext* ctx) {
 }
 
 // vrcam's timer, every 200 ms: queue a read of the hands on the UI thread.
+// Local fix (2026-12-15): the game's message log ("<hero> says: ...", chat, pickups) is pinned to the left edge of
+// the picture, outside what the headset's lenses show (owner: only its right end visible). Move the panels that hold
+// it right by [hud] chat_shift layout units (0 leaves them). The game may lay a panel out again: whenever its x is
+// not the one set here, that x is taken as its own and the shift applied anew. UI thread.
+std::atomic<int> g_chatShift{600};
+std::atomic<bool> g_chatQueued{false};
+void SetChatShift(int units){g_chatShift.store(units);}
+void __cdecl ShiftChat(const PluginContext* ctx,void*) noexcept {
+    g_chatQueued.store(false);
+    if(!g_widgets||!g_widgets->findPanel||!g_widgets->findWidget||!g_widgets->getWidgetRect||
+       !HasWidgetServiceField(g_widgets,WidgetServiceSetWidgetRectFieldEnd)||!g_widgets->setWidgetRect)return;
+    // The panels the message log may live in, and names its list may have (the loader finds widgets by name only).
+    static const char* const panels[]={"HUDMessagePanel","ChatPanel","HUDPanel","HUDWarnings"};
+    static const char* const lists[]={"GlobalChatListContainer","ListContainer","ChatList","ChatListWidget","ChatHistory","MessageList","Messages","MessageLog",
+        "ChatMessages","GameMessages","MessageListContainer","ChatListContainer","ChatContainer","MessageContainer","HistoryList",
+        "ChatArea","MessageArea","Chat","Log","ChatLog","ChatBox","ChatHistoryList","ChatEntries","Entries","TextList"};
+    constexpr int P=sizeof panels/sizeof*panels,N=sizeof lists/sizeof*lists;
+    static int base[P][N],placed[P][N];static bool init=false,surveyed[P]{};static int told=0;
+    if(!init){init=true;for(auto& row:base)for(int& v:row)v=INT32_MIN;for(auto& row:placed)for(int& v:row)v=INT32_MIN;}
+    const int shift=g_chatShift.load();
+    for(int p=0;p<P;++p){
+        Widgets::WidgetHandle panel=0;
+        if(g_widgets->findPanel(ctx,panels[p],&panel)!=Widgets::Result::Success)continue;
+        std::string found;
+        for(int i=0;i<N;++i){
+            Widgets::WidgetHandle w=0;Widgets::Rect r{};
+            if(g_widgets->findWidget(ctx,panel,lists[i],&w)!=Widgets::Result::Success||
+               g_widgets->getWidgetRect(ctx,w,&r)!=Widgets::Result::Success)continue;
+            if(!surveyed[p]){char b[96];snprintf(b,sizeof b," %s %d,%d %dx%d",lists[i],r.x,r.y,r.width,r.height);found+=b;}
+            if(r.x!=placed[p][i])base[p][i]=r.x;   // first sight, or the game laid it out again: its own place
+            if(base[p][i]>400)continue;            // only lists at the left edge
+            const int want=base[p][i]+shift;
+            if(r.x==want){placed[p][i]=want;continue;}
+            Widgets::Rect moved=r;moved.x=want;
+            const auto result=g_widgets->setWidgetRect(ctx,w,&moved);
+            placed[p][i]=result==Widgets::Result::Success?want:INT32_MIN;
+            if(told<12){++told;char b[220];snprintf(b,sizeof b,"Frame HUD: %s/%s at %d,%d %dx%d moved right by %d to x %d (result %u)",
+                panels[p],lists[i],r.x,r.y,r.width,r.height,shift,want,unsigned(result));Log(b);}
+        }
+        if(!surveyed[p]){surveyed[p]=true;Log(("Frame HUD: message-log survey "+std::string(panels[p])+":"+(found.empty()?std::string(" none of the names found"):found)).c_str());}
+    }
+}
 void Tick() {
     if (!g_threads || !g_ctx) return;
+    {static ULONGLONG nextChat=0;const ULONGLONG now=GetTickCount64();
+     if(now>=nextChat&&!g_chatQueued.exchange(true)){nextChat=now+500;
+      if(g_threads->runOnUiThread(g_ctx,&ShiftChat,nullptr)!=Threads::Result::Success)g_chatQueued.store(false);}}
     uintptr_t token=0;bool recovered=false;
     {std::lock_guard lock(g_readMutex);
      if(g_readTicket.Expired(GetTickCount64(),1000)){g_readTicket.Cancel();recovered=true;}
@@ -1953,13 +1999,17 @@ void __cdecl UpdateField(const PluginContext* ctx,void* user) noexcept {
     const auto bits=reinterpret_cast<uintptr_t>(user);unsigned pos=unsigned(bits);bool poll=pos==0;
     if(g_keyboardText.load()&&uint32_t(bits>>32)==g_keyboardEpoch.load()){
         if(!mpfields::Api(g_widgets).ready()){static bool told=false;if(!told){told=true;Log("Frame multiplayer: loader lacks widget focus/screen bounds; native input-method fallback");}g_field.store(-2);}
-        else {int next=mpfields::Scan(ctx,g_widgets,poll?-1:int(pos&65535)-1,poll?-1:int(pos>>16)-1);if(g_field.exchange(next)!=next&&next>=0)++g_fieldEpoch;}
+        else {const uint32_t alt=g_fieldAlt.load();
+            int next=mpfields::Scan(ctx,g_widgets,poll?-1:int(pos&65535)-1,poll?-1:int(pos>>16)-1,
+                poll?-1:int(alt&65535)-1,poll?-1:int(alt>>16)-1,poll?nullptr:+[](const char* s){Log(s);},poll?g_field.load():-1);
+            if(g_field.exchange(next)!=next&&next>=0)++g_fieldEpoch;}
     }
     if(poll)g_scanPending.store(false);
 }
-void MultiplayerField(int x,int y){
+void MultiplayerField(int x,int y,int altX,int altY){
     if(!g_keyboardText.load()||!g_threads||!g_ctx||!g_threads->runOnUiThread)return;
     const bool poll=x<0;if(poll&&g_scanPending.exchange(true))return;
+    if(!poll)g_fieldAlt.store(altX>=0&&altY>=0&&altX<65535&&altY<65535?(uint32_t(altY+1)<<16)|uint32_t(altX+1):0u);
     if(!poll&&(x>65534||y<0||y>65534))return;
     uintptr_t v=(uintptr_t(g_keyboardEpoch.load())<<32)|(poll?0u:((unsigned(y+1)<<16)|unsigned(x+1)));
     if(g_threads->runOnUiThread(g_ctx,&UpdateField,reinterpret_cast<void*>(v))!=Threads::Result::Success&&poll)g_scanPending.store(false);

@@ -4,4 +4,5 @@ int main(){using namespace mpfields; Box b[7]{}; b[0]={true,true,10,20,100,25}; 
  assert(Pick(b,10,20)==0 && Pick(b,110,20)==-1 && Pick(b,129,20)==-1 && Pick(b,135,24)==1);
  b[4]={true,false,30,30,40,10}; assert(Pick(b,10,20)==-1 && Pick(b,31,31)==4 && Active(b)==-1);
  b[4].focused=true;assert(Active(b)==4); b[4].available=false;assert(Active(b)==0);
+ { Box d[7]{}; d[4]={true,true,1259,722,505,52}; d[5]={true,false,1259,835,505,52}; d[6]={true,false,1259,746,531,55}; assert(Active(d)==4); d[4].focused=false; assert(Active(d)==-1); d[6].focused=true; assert(Active(d)==6); }
  D2RL::WidgetService old{};old.serviceSize=sizeof(old);old.serviceVersion=1;assert(!Api(&old).ready());assert(!Api(nullptr).ready());}

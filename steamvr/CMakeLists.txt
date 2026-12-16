@@ -67,6 +67,8 @@ add_library(d2rl-pcvr SHARED ${ROOT}/vr/vrcam.cpp ${ROOT}/vr/dlss_mv.cpp ${ROOT}
 # RC compilers do not reliably report included headers to Ninja. A version
 # bump must rebuild Windows VERSIONINFO even in an existing developer tree.
 set_property(SOURCE ${ROOT}/vr/vrcam.rc APPEND PROPERTY OBJECT_DEPENDS ${ROOT}/vr/pcvr_identity.h)
+include(${ROOT}/deps/D2RLoader-PluginSDK/cmake/D2RLPluginEmbedConfig.cmake)
+d2rlplugin_embed_config(TARGET d2rl-pcvr FILE ${ROOT}/vr/pcvr_netmatch.toml)   # local: match host and client by settings, not by the DLL bytes
 # Native enemy/object room availability and ongoing unit delivery.
 target_sources(d2rl-pcvr PRIVATE ${ROOT}/vr/room_subscription.cpp)
 add_executable(room-subscription-test room_subscription_test.cpp)
@@ -222,7 +224,7 @@ target_include_directories(haptic-pulse-test PRIVATE ${OPENXR_SDK}/include)
 target_link_libraries(haptic-pulse-test PRIVATE framevr-runtime)
 add_executable(thread-stats-test thread_stats_test.cpp)
 # [debug] draw_sampler: where the draw thread's time goes in an eye pass (draw_sampler.h the tables, draw_sampler_capture.cpp the sampling)
-target_sources(d2rl-pcvr PRIVATE draw_sampler_capture.cpp ${ROOT}/vr/render_task_hooks.cpp)   # render_task_hooks: the game's render tasks and drain, timed during a capture
+target_sources(d2rl-pcvr PRIVATE draw_sampler_capture.cpp task_gpu.cpp ${ROOT}/vr/render_task_hooks.cpp)   # render_task_hooks: the game's render tasks and drain, timed during a capture
 target_sources(d2rl-pcvr PRIVATE ${ROOT}/vr/game_patches.cpp)   # [game_patches]: small changes to the game's render code, each with a switch
 add_executable(cull-volume-test cull_volume_test.cpp)   # [game_patches] cull_once: one cull volume for both eyes, and the second eye proven inside it
 add_executable(game-patch-plan-test game_patch_plan_test.cpp)   # fingerprints with bytes left out; the bytes a patch writes for given addresses
