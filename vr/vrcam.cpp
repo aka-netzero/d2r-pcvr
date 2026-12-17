@@ -13614,6 +13614,13 @@ void TryRegister() {
         std::string skip;
         for (const wchar_t* c = skipW; *c; ++c) skip += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';
         taskgpu::EnableListTasks(skip.c_str());
+        wchar_t keepW[512];
+        GetPrivateProfileStringW(L"stereo", L"replay_keep_state",
+                                 L"Clutter + Height + Fluid + Friends|Mid-frame Rendering|Early Post Processing|Late Post Processing",
+                                 keepW, 512, g_iniPath);
+        std::string keep;
+        for (const wchar_t* c = keepW; *c; ++c) keep += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';
+        taskgpu::KeepStateOf(keep.c_str());
         // The task names come from the hooks on the game's task runner: in now, or once its code is decrypted.
         if (!rendertasks::Install().empty())
             std::thread([] {
