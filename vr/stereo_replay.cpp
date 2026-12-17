@@ -396,7 +396,7 @@ std::atomic<bool> g_restorePending{false};
 int g_leftCopied = 0;
 std::atomic<uint32_t> g_lateSlots{0};
 effect_runtime* g_rt = nullptr;
-effect_technique g_rightTech{};
+effect_technique g_rightTech{}, g_leftTech{};
 std::atomic<bool> g_rightEffects{false};
 uint64_t g_rtvRes[8] = {};
 resource_view g_rtv[8] = {};
@@ -524,7 +524,9 @@ bool EffectsAtHold(ID3D12Resource* bb, UINT index, bool right) {
     if (!g_rt || index >= 8) return false;
     // The right eye's technique only once ReShade has it on (made, after the
     // left eye's pass switched it on): nothing wanted, no effects to draw.
-    if (right && (!g_rightTech.handle || !g_rt->get_technique_state(g_rightTech))) return false;
+    // Local: the left eye's technique says it (while replaying the techniques no longer go by turns, so the right one
+    // stays off and render_technique draws it all the same).
+    if (right && (!g_rightTech.handle || !g_rt->get_technique_state(g_leftTech.handle ? g_leftTech : g_rightTech))) return false;
     device* dev = g_rt->get_device();
     const resource res{(uint64_t)bb};
     if (g_rtvRes[index] != res.handle) {
@@ -658,7 +660,8 @@ void SetProjection(float projSx, float projShift) {
     g_projOk = std::isfinite(projSx) && projSx != 0.0f && std::isfinite(projShift);
     ReleaseSRWLockExclusive(&g_eyesLock);
 }
-void SetEffects(effect_runtime* rt, effect_technique right) {
+void SetEffects(effect_runtime* rt, effect_technique right, effect_technique left) {
+    g_leftTech = left;
     if (g_rt != rt) { for (auto& v : g_rtv) v = {0}; for (auto& r : g_rtvRes) r = 0; }   // (views of the old runtime's device go with it)
     g_rt = rt;
     g_rightTech = right;
