@@ -6,6 +6,7 @@
 // in a buffer made before the capture (steamvr/draw_sampler_capture.cpp), and around a task's run the
 // thread's own slot written to say which task it is in (steamvr/task_slots.h). No lock, no allocation, no log.
 // The arguments go to the game's function as they came, and its result comes back as it was.
+#include <mutex>
 #include <windows.h>
 #include <atomic>
 #include <cstdio>
@@ -96,6 +97,8 @@ std::string said;
 }  // namespace
 
 std::string Install() {
+    static std::mutex installing;   // local: Replay's retry thread and the draw sampler's may both try
+    std::lock_guard installLock(installing);
     std::string why;
     if (!runIn) {
         // All of the fingerprint first (it proves what the hook reads), then the hook over its first instructions.
