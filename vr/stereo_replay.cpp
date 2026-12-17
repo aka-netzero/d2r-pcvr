@@ -32,6 +32,7 @@
 #include "game_device_only.h"
 #include "replay_camera.h"
 #include "replay_groups.h"
+#include "../steamvr/task_gpu.h"   // local: [stereo] replay_skip
 #include "replay_pause.h"
 #include "sigscan.h"
 #include "transport.h"
@@ -784,7 +785,14 @@ bool RightFromLeft() {
         return false;
     }
     std::unique_lock gpu(g_gpuMx);
-    if (!CopySlots(1)) { ++g_statFails; return false; }
+    if (!CopySlots(1)) { ++g_statFails; return false; }   // the right eye's camera into the slots, before the replay
+    {   // Local: the render tasks that step a simulation (grass, fluids) ran for the left eye already; again they would
+        // step it twice a frame. Left out, the right eye draws with the state the left eye made, as two passes do.
+        static uint32_t told = 0;
+        const size_t before = subs.size();
+        subs.erase(std::remove_if(subs.begin(), subs.end(), [](const Sub& s) { return taskgpu::ReplaySkips(s.cl); }), subs.end());
+        if (before != subs.size() && told++ < 3) LogF("vrcam: replay - %zu of %zu lists left out of the right eye (replay_skip)", before - subs.size(), before);
+    }
     if (marks >= replaygroups::kGame)   // the game's calls seen from the next pair on (each queue once)
         for (const Sub& s : subs) {
             static std::vector<ID3D12CommandQueue*> hooked;

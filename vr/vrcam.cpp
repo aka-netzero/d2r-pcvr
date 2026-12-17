@@ -13802,6 +13802,21 @@ void TryRegister() {
         stereoreplay::Register(&Log, g_replaySettings);
         framevr::SetReplayUnlocked(true);
         Log("vrcam: replay - unlocked by [stereo] replay = 1: Both eyes draws the right eye from the left pass");
+        // Local (2026-12-17): the render tasks whose lists step a simulation are not run again for the right eye
+        // ([debug] task_gpu found the grass/fluid state they carry from pass to pass). Names split by '|'; none = "".
+        wchar_t skipW[512];
+        GetPrivateProfileStringW(L"stereo", L"replay_skip", L"Clutter + Height + Fluid + Friends", skipW, 512, g_iniPath);
+        std::string skip;
+        for (const wchar_t* c = skipW; *c; ++c) skip += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';
+        taskgpu::EnableListTasks(skip.c_str());
+        // The task names come from the hooks on the game's task runner: in now, or once its code is decrypted.
+        if (!rendertasks::Install().empty())
+            std::thread([] {
+                for (int i = 0; i < 1200; ++i) {
+                    Sleep(500);
+                    if (rendertasks::Install().empty()) { Log("vrcam: replay - render task hooks in (replay_skip can name the lists)"); break; }
+                }
+            }).detach();
     }
     framevr::scenedepth::Register(&Log);
     framevr::lightbounds::Register(&Log);

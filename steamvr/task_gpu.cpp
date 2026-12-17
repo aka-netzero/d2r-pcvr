@@ -31,6 +31,12 @@ void (*logger)(const char*) = nullptr;
 void Say(const char* s) { if (logger) logger(s); }
 
 std::atomic<bool> active{false};        // a capture runs: lists are timed
+std::atomic<bool> listTagging{false};   // Replay on: each list's render task is kept (EnableListTasks)
+std::mutex listTaskMutex;
+std::unordered_map<const void*, uint64_t> listTask;   // a native list -> the render tasks that recorded in it since its reset (bit 63: outside any)
+std::vector<std::string> skipNames;
+thread_local const void* t_taskList = nullptr;
+thread_local uint64_t t_taskBit = 0;   // what t_taskList was last marked with
 std::atomic<int> eyeNow{-1}, lastEye{0};
 thread_local int t_task = -1;
 
@@ -138,6 +144,11 @@ bool Setup(ID3D12GraphicsCommandList* list) {
 // many draws after the first cost one compare.
 thread_local ID3D12GraphicsCommandList* t_tagged = nullptr;
 void Tag(command_list* cl, bool reset) {
+    if (listTagging.load(std::memory_order_relaxed)) {   // Replay: which render tasks record in the list (once per list and task)
+        const void* l = cl->get_native() ? reinterpret_cast<const void*>(cl->get_native()) : nullptr;
+        const uint64_t bit = t_task >= 0 && t_task < OutsideTasks ? 1ull << t_task : 1ull << 63;
+        if (l && (l != t_taskList || bit != t_taskBit)) { t_taskList = l; t_taskBit = bit; std::lock_guard lock(listTaskMutex); listTask[l] |= bit; }
+    }
     if (!active.load(std::memory_order_relaxed) || failed.load()) return;
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     if (!list || (!reset && list == t_tagged)) return;
@@ -163,6 +174,8 @@ void Tag(command_list* cl, bool reset) {
 void OnReset(command_list* cl) {
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     if (list == t_tagged) t_tagged = nullptr;
+    if (list == t_taskList) t_taskList = nullptr;
+    if (listTagging.load(std::memory_order_relaxed)) { std::lock_guard lock(listTaskMutex); listTask.erase(list); }   // reused: not that task's any more
 }
 // --- What each pass carries over to the next ([debug] task_gpu; local, 2026-12-17) ---------------------------------
 // For Replay (vr/stereo_replay.h): running the left pass's lists again for the right eye is safe for work that only
@@ -447,10 +460,11 @@ void Request(unsigned request, unsigned pairs) {
     char line[160]; std::snprintf(line, sizeof line, "Frame task GPU: capture of %u pairs asked ([debug] task_gpu=%u); the render task hooks must be in ([debug] draw_sampler)", remaining, request);
     Say(line);
 }
-bool Active() noexcept { return active.load(std::memory_order_relaxed); }
+bool Active() noexcept { return active.load(std::memory_order_relaxed) || listTagging.load(std::memory_order_relaxed); }
 void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
     if (index >= OutsideTasks) { t_task = -1; return; }
-    t_task = index; t_tagged = nullptr;
+    t_task = index; t_tagged = nullptr; t_taskList = nullptr;
+    t_taskBit = 0;
     if (!names[index][0] && namePointer > 0x10000) {
         char buffer[64] = {};
         if (framevr::ReadMemory(buffer, reinterpret_cast<const void*>(uintptr_t(namePointer)), sizeof buffer - 1)) {
@@ -460,7 +474,7 @@ void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
         }
     }
 }
-void TaskLeave() noexcept { t_task = -1; t_tagged = nullptr; }
+void TaskLeave() noexcept { t_task = -1; t_tagged = nullptr; t_taskList = nullptr; t_taskBit = 0; }
 void SetEye(int eye) noexcept {
     if (eye >= 0) { lastEye.store(eye, std::memory_order_relaxed); if (active.load(std::memory_order_relaxed)) carry::EndPass(); }
     eyeNow.store(eye, std::memory_order_relaxed);
@@ -475,6 +489,42 @@ void EndPair() noexcept {
         Harvest(false);
         if (!--drain) { Harvest(true); Report(); carry::Report(); }
     }
+}
+
+void EnableListTasks(const char* skip) {
+    {
+        std::lock_guard lock(listTaskMutex);
+        skipNames.clear();
+        std::string s = skip ? skip : "";
+        for (size_t at = 0; at <= s.size();) {
+            size_t bar = s.find('|', at); if (bar == std::string::npos) bar = s.size();
+            std::string name = s.substr(at, bar - at);
+            while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+            while (!name.empty() && name.back() == ' ') name.pop_back();
+            if (!name.empty()) skipNames.push_back(name);
+            at = bar + 1;
+        }
+    }
+    listTagging = true;
+    std::string all;
+    for (const auto& n : skipNames) all += (all.empty() ? "" : ", ") + n;
+    char line[300]; std::snprintf(line, sizeof line, "Frame replay: render tasks left out of the right eye's replay: %s", all.empty() ? "none" : all.c_str());
+    Say(line);
+}
+bool ReplaySkips(const void* list) noexcept {
+    if (!listTagging.load(std::memory_order_relaxed) || !list) return false;
+    std::lock_guard lock(listTaskMutex);
+    if (skipNames.empty()) return false;
+    // Only a list ALL of whose commands came from skipped tasks: one that also draws for the eye must run.
+    const auto it = listTask.find(list);
+    if (it == listTask.end() || !it->second || (it->second >> 63)) return false;
+    for (int t = 0; t < OutsideTasks; ++t) {
+        if (!(it->second >> t & 1)) continue;
+        bool skip = false;
+        for (const auto& n : skipNames) if (names[t][0] && n == names[t]) { skip = true; break; }
+        if (!skip) return false;
+    }
+    return true;
 }
 
 }  // namespace taskgpu

@@ -28,3 +28,11 @@ void SetEye(int eye) noexcept;
 void EndPair() noexcept;
 
 }  // namespace taskgpu
+
+namespace taskgpu {
+// Local (2026-12-17), for Replay: which render task recorded each command list, kept while Replay is on, so the right
+// eye's replay can leave out the tasks that step a simulation ([stereo] replay_skip, task names split by '|').
+// The render task hooks must be in for the names (vr/render_task_hooks.cpp).
+void EnableListTasks(const char* skipNames);
+bool ReplaySkips(const void* list) noexcept;
+}  // namespace taskgpu
