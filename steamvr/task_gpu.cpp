@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <map>
 #include <vector>
 #include <algorithm>
 #include <string>
@@ -163,11 +164,141 @@ void OnReset(command_list* cl) {
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     if (list == t_tagged) t_tagged = nullptr;
 }
-void OnBarrier(command_list* cl, uint32_t, const resource*, const resource_usage*, const resource_usage*) { Tag(cl, false); }
+// --- What each pass carries over to the next ([debug] task_gpu; local, 2026-12-17) ---------------------------------
+// For Replay (vr/stereo_replay.h): running the left pass's lists again for the right eye is safe for work that only
+// draws, not for work whose results a later pass reads (a temporal history, a simulation's state). From the game's
+// barriers, clears and copies: per pass and resource, which render task touched it first and how. A first touch that
+// reads (a barrier into a read state, or read-and-write) a resource an earlier pass wrote is carried-over state; so is
+// one left in a read state since an earlier pass that wrote it (it may be read with no barrier at all, then rewritten).
+// Recording order across threads is not GPU order; within a pass the render tasks are ordered by their index.
+namespace carry {
+constexpr uint8_t R = 1, W = 2;
+struct First { uint8_t kind = 0, all = 0; bool oldReadable = false; };   // kind: the first touch; all: every touch
+struct ResInfo { int lastWritePass = -1; int lastWriter = -1; std::string desc; uint32_t passes = 0, written = 0; };
+std::mutex mx;
+int pass = 0;   // the eye pass now (SetEye counts them)
+std::map<std::pair<uint64_t, int>, First> now;   // (resource, task) -> its first touch in this pass
+std::unordered_map<uint64_t, ResInfo> infos;
+std::map<std::string, uint32_t> found;          // what was seen -> passes
+uint32_t passesSeen = 0;
+int Order(int task) { return task < OutsideTasks ? task : task == OutsideTasks ? 50 : 60; }
+bool Reads(resource_usage u) {
+    return (uint32_t(u) & (uint32_t(resource_usage::shader_resource) | uint32_t(resource_usage::depth_stencil_read) |
+            uint32_t(resource_usage::copy_source) | uint32_t(resource_usage::resolve_source) | uint32_t(resource_usage::indirect_argument) |
+            uint32_t(resource_usage::constant_buffer) | uint32_t(resource_usage::vertex_buffer) | uint32_t(resource_usage::index_buffer))) != 0 &&
+           !(uint32_t(u) & 0x80000000u);
+}
+bool Writes(resource_usage u) {
+    return (uint32_t(u) & (uint32_t(resource_usage::render_target) | uint32_t(resource_usage::depth_stencil_write) |
+            uint32_t(resource_usage::unordered_access) | uint32_t(resource_usage::copy_dest) | uint32_t(resource_usage::resolve_dest))) != 0 &&
+           !(uint32_t(u) & 0x80000000u);
+}
+std::string Describe(device* dev, resource r) {
+    const resource_desc d = dev->get_resource_desc(r);
+    char s[96];
+    if (d.type == resource_type::buffer) std::snprintf(s, sizeof s, "buffer %llu bytes", (unsigned long long)d.buffer.size);
+    else std::snprintf(s, sizeof s, "texture %ux%u fmt %u%s", d.texture.width, d.texture.height, unsigned(d.texture.format),
+                       d.texture.depth_or_layers > 1 ? " (layers)" : "");
+    return s;
+}
+int CurrentTask() {
+    if (t_task >= 0) return t_task;
+    return eyeNow.load(std::memory_order_relaxed) >= 0 ? OutsideTasks : BetweenPasses;
+}
+// kind: R, W or R|W (a UAV, read and written); oldReadable: the state it came from was a read one.
+void Touch(command_list* cl, resource r, uint8_t kind, bool oldReadable) {
+    if (!active.load(std::memory_order_relaxed) || !r.handle) return;
+    const int task = CurrentTask();
+    std::lock_guard lock(mx);
+    auto& f = now[{r.handle, task}];
+    if (!f.kind) { f.kind = kind; f.oldReadable = oldReadable; }   // the first touch decides
+    f.all |= kind;
+    auto& info = infos[r.handle];
+    if (info.desc.empty()) info.desc = Describe(cl->get_device(), r);
+}
+const char* Name(int task) { return task >= 0 && task < MaxTasks && names[task][0] ? names[task] : "?"; }
+// The pass just drawn: what it found carried over, then what it wrote.
+void EndPass() {
+    std::lock_guard lock(mx);
+    if (now.empty()) { ++pass; return; }
+    ++passesSeen;
+    // Per resource: the first task (by order) and its first touch, any writer, the last writer.
+    struct Agg { int first = -1; First f; int lastWriter = -1; bool any = false, wrote = false; };
+    std::unordered_map<uint64_t, Agg> by;
+    for (const auto& [key, f] : now) {
+        Agg& a = by[key.first];
+        const int t = key.second;
+        if (!a.any || Order(t) < Order(a.first)) { a.first = t; a.f = f; }
+        a.any = true;
+        if (f.all & W) { a.wrote = true; if (a.lastWriter < 0 || Order(t) > Order(a.lastWriter)) a.lastWriter = t; }
+    }
+    for (const auto& [res, a] : by) {
+        ResInfo& info = infos[res];
+        ++info.passes;
+        if (info.lastWritePass >= 0 && info.lastWritePass < pass) {
+            const char* how = (a.f.kind & R) && (a.f.kind & W) ? "read-written first (UAV)" : (a.f.kind & R) ? "read first" :
+                              a.f.oldReadable ? "left readable, then rewritten" : nullptr;
+            if (how) {
+                char key[300];
+                std::snprintf(key, sizeof key, "%s: first %s <- written by %s, %d pass(es) before (%s) | %s",
+                              how, Name(a.first), Name(info.lastWriter), pass - info.lastWritePass,
+                              pass - info.lastWritePass == 1 ? "the other eye" : pass - info.lastWritePass == 2 ? "this eye, last pair" : "older",
+                              info.desc.c_str());
+                ++found[key];
+            }
+        }
+        if (a.wrote) { info.lastWritePass = pass; info.lastWriter = a.lastWriter; ++info.written; }
+    }
+    now.clear();
+    ++pass;
+}
+void Reset() { std::lock_guard lock(mx); now.clear(); infos.clear(); found.clear(); pass = 0; passesSeen = 0; }
+void Report() {
+    std::lock_guard lock(mx);
+    char line[400];
+    std::snprintf(line, sizeof line, "Frame task state: %u eye passes; what a pass found from an earlier one (passes seen; the most first):", passesSeen);
+    Say(line);
+    std::vector<std::pair<uint32_t, std::string>> v;
+    for (const auto& [k, n] : found) v.emplace_back(n, k);
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    int shown = 0;
+    for (const auto& [n, k] : v) {
+        if (n * 10 < passesSeen) continue;   // under one pass in ten: noise (loading, a menu)
+        if (++shown > 60) break;
+        std::snprintf(line, sizeof line, "Frame task state: %5u  %s", n, k.c_str());
+        Say(line);
+    }
+    std::snprintf(line, sizeof line, "Frame task state: %d kind(s) shown, %zu found in all, %zu resources touched", shown, v.size(), infos.size());
+    Say(line);
+}
+}  // namespace carry
+
+void OnBarrier(command_list* cl, uint32_t count, const resource* rs, const resource_usage* olds, const resource_usage* news) {
+    Tag(cl, false);
+    if (!active.load(std::memory_order_relaxed)) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const resource_usage o = olds[i], n = news[i];
+        const bool uav = (uint32_t(n) & uint32_t(resource_usage::unordered_access)) != 0;
+        const uint8_t kind = uav ? uint8_t(carry::R | carry::W) : carry::Writes(n) ? carry::W : carry::Reads(n) ? carry::R : 0;
+        if (kind) carry::Touch(cl, rs[i], kind, carry::Reads(o) && !carry::Writes(o));
+    }
+}
 void OnTargets(command_list* cl, uint32_t, const resource_view*, resource_view) { Tag(cl, false); }
-bool OnClearDepth(command_list* cl, resource_view, const float*, const uint8_t*, uint32_t, const rect*) { Tag(cl, false); return false; }
-bool OnClearColor(command_list* cl, resource_view, const float*, uint32_t, const rect*) { Tag(cl, false); return false; }
-bool OnCopy(command_list* cl, resource, resource) { Tag(cl, false); return false; }
+bool OnClearDepth(command_list* cl, resource_view v, const float*, const uint8_t*, uint32_t rects, const rect*) {
+    Tag(cl, false);
+    if (active.load(std::memory_order_relaxed) && !rects) carry::Touch(cl, cl->get_device()->get_resource_from_view(v), carry::W, false);
+    return false;
+}
+bool OnClearColor(command_list* cl, resource_view v, const float*, uint32_t rects, const rect*) {
+    Tag(cl, false);
+    if (active.load(std::memory_order_relaxed) && !rects) carry::Touch(cl, cl->get_device()->get_resource_from_view(v), carry::W, false);
+    return false;
+}
+bool OnCopy(command_list* cl, resource src, resource dst) {
+    Tag(cl, false);
+    if (active.load(std::memory_order_relaxed)) { carry::Touch(cl, src, carry::R, false); carry::Touch(cl, dst, carry::W, false); }
+    return false;
+}
 void OnExecute(command_queue* q, command_list* cl) {
     if (!active.load(std::memory_order_relaxed) && !drain.load(std::memory_order_relaxed)) return;
     nExecAll.fetch_add(1, std::memory_order_relaxed);
@@ -307,6 +438,7 @@ void Request(unsigned request, unsigned pairs) {
     if (!request) { active = false; return; }
     std::memset(sumMs, 0, sizeof sumMs); std::memset(lists, 0, sizeof lists);
     for (auto& v : spans) v.clear();
+    carry::Reset();
     std::strcpy(names[OutsideTasks], "(eye pass, outside the render tasks)");
     std::strcpy(names[BetweenPasses], "(outside the eye passes, after this eye)");
     pairsCaptured = 0; dropped = 0; remaining = pairs ? pairs : 360; drain = 0;
@@ -329,7 +461,10 @@ void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
     }
 }
 void TaskLeave() noexcept { t_task = -1; t_tagged = nullptr; }
-void SetEye(int eye) noexcept { if (eye >= 0) lastEye.store(eye, std::memory_order_relaxed); eyeNow.store(eye, std::memory_order_relaxed); }
+void SetEye(int eye) noexcept {
+    if (eye >= 0) { lastEye.store(eye, std::memory_order_relaxed); if (active.load(std::memory_order_relaxed)) carry::EndPass(); }
+    eyeNow.store(eye, std::memory_order_relaxed);
+}
 void EndPair() noexcept {
     pairNow.fetch_add(1);
     if (active.load()) {
@@ -338,7 +473,7 @@ void EndPair() noexcept {
         if (ready.load() && remaining && !--remaining) { active = false; drain = Lag + 2; }
     } else if (drain) {
         Harvest(false);
-        if (!--drain) { Harvest(true); Report(); }
+        if (!--drain) { Harvest(true); Report(); carry::Report(); }
     }
 }
 
