@@ -2594,6 +2594,10 @@ struct TableBox { float vp[16]; float hero[3]; bool ok; };
 TableBox g_tableBox{};   // under g_skyLock
 SRWLOCK g_skyLock = SRWLOCK_INIT;
 SkyView g_skyView[2]{};
+// Local: a replayed pair has no right-eye pass to write g_skyView[1] (vr/stereo_replay.h), so the left eye's writes make it:
+// the left camera moved along its own x by the replay's shift, its off-axis term less the replay's. Under g_skyLock.
+std::atomic<bool> g_replaySky{false};
+void ReplaySkyRight();
 
 // The FlatVR screen's angular height, from BodyWalk's own settings file: the
 // game camera's vertical FOV set to it maps the picture onto the screen one to
@@ -3515,7 +3519,7 @@ bool CampfireView(const d2rcam::WorldView& in, float out[16]) {
         for (int i = 0; i < 3; ++i) { sv.axes[i] = view[i*4]; sv.axes[3 + i] = view[i*4 + 1]; sv.axes[6 + i] = view[i*4 + 2]; }
         sv.eyeRel[0] = camPos.x - ground[0]; sv.eyeRel[1] = camPos.y - ground[1]; sv.eyeRel[2] = camPos.z - ground[2];
         memcpy(sv.hero, ground, sizeof sv.hero);
-        sv.axes_ok = true;
+        sv.axes_ok = true; ReplaySkyRight();
         ReleaseSRWLockExclusive(&g_skyLock);
     }
     g_viewBuilds.fetch_add(1);
@@ -3705,7 +3709,7 @@ bool VrViewInner(const d2rcam::WorldView& in, float out[16]) {
         for (int i = 0; i < 3; ++i) { sv.axes[i] = view[i*4]; sv.axes[3 + i] = view[i*4 + 1]; sv.axes[6 + i] = view[i*4 + 2]; }
         sv.eyeRel[0] = camPos.x - L[0]; sv.eyeRel[1] = camPos.y - L[1]; sv.eyeRel[2] = camPos.z - L[2];
         memcpy(sv.hero, L, sizeof sv.hero);
-        sv.axes_ok = true;
+        sv.axes_ok = true; ReplaySkyRight();
         ReleaseSRWLockExclusive(&g_skyLock);
     }
     g_camYaw.store(yaw);
@@ -3798,12 +3802,24 @@ bool VrProjInner(const d2rcam::WorldView& in, float M[16]) {
 #endif
     AcquireSRWLockExclusive(&g_skyLock);
     SkyView& sv = g_skyView[g_eye.load() & 1];
-    sv.proj[0] = M[0]; sv.proj[1] = M[5]; sv.proj[2] = M[8]; sv.proj[3] = M[9]; sv.proj_ok = true;
+    sv.proj[0] = M[0]; sv.proj[1] = M[5]; sv.proj[2] = M[8]; sv.proj[3] = M[9]; sv.proj_ok = true; ReplaySkyRight();
     ReleaseSRWLockExclusive(&g_skyLock);
     return true;
 }
 
 // While attacking along the hand, "under the cursor" is under the hand's ray.
+void ReplaySkyRight() {
+#ifdef D2RVR_NATIVE_OPENXR
+    if (!g_replaySky.load() || (g_eye.load() & 1)) return;
+    const SkyView& l = g_skyView[0];
+    SkyView r = l;
+    const float shift = framevr::ReplayShift();
+    for (int i = 0; i < 3; ++i) r.eyeRel[i] = l.eyeRel[i] + l.axes[i] * shift;   // axes[0..2]: the camera's x in the world
+    r.proj[2] = l.proj[2] - framevr::ReplayProjShift();
+    g_skyView[1] = r;
+#endif
+}
+
 bool VrRay(float origin[3], float dir[3]) {
     if (!g_enabled.load() || !g_aimRay.load()) return false;
     if (!g_aimDown && GetTickCount64() >= g_aimRayUntil.load()) { g_aimRay.store(false); return false; }
@@ -8606,6 +8622,7 @@ uintptr_t HookDrawGameScreen(int a) {
     const bool wantReplay = ReplayWanted();
     framevr::BeginPair(false, wantReplay);
     const bool replay = wantReplay && framevr::ReplayPair();
+    g_replaySky.store(replay);
     if(framevr::TakeWorldRecenter())Recenter();
 #else
     const bool replay = false;
@@ -12457,8 +12474,18 @@ void OnFinishEffects(reshade::api::effect_runtime* rt, reshade::api::command_lis
     const bool pair = g_tech[fxp::Full][1].handle != 0;
     const auto have = [&](fxp::Size s) { return g_tech[s][0].handle && (g_tech[s][1].handle || !pair); };
     const fxp::Size size = fxp::Available(fxp::SizeFor(uses), have(fxp::Lean), have(fxp::Mask));
+#ifdef D2RVR_NATIVE_OPENXR
+    // Local: Replay renders the right eye's technique of the size in use (it was written when there was only Full: a
+    // smaller size left the right eye without its effects - no sky, no fog).
+    stereoreplay::SetEffects(rt, g_tech[size][1].handle ? g_tech[size][1] : g_tech[fxp::Full][1], g_tech[size][1].handle ? g_tech[size][0] : g_tech[fxp::Full][0]);
+#endif
     // The campfire's night alone: one technique for both eyes (it reads the depth alone).
-    const int next = campfireNight ? 0 : AfrOn() && pair ? g_fxEye ^ 1 : 0;
+#ifdef D2RVR_NATIVE_OPENXR
+    const bool replaying = g_replaySky.load();   // local: Replay draws the right eye's technique itself; the left keeps its own
+#else
+    const bool replaying = false;
+#endif
+    const int next = campfireNight || replaying ? 0 : AfrOn() && pair ? g_fxEye ^ 1 : 0;
     // the next frame's first: the effect never has none on in between
     if (want && !rt->get_technique_state(g_tech[size][next])) rt->set_technique_state(g_tech[size][next], true);
     for (int s = 0; s < fxp::SizeCount; ++s)

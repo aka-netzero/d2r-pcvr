@@ -35,7 +35,8 @@ void Configure(const Settings& settings);
 void SetLeftView(const float view[16], float shiftWorld);
 void SetProjection(float projSx, float projShift);
 // From the effects: the runtime and the right eye's technique.
-void SetEffects(reshade::api::effect_runtime* rt, reshade::api::effect_technique right);
+// left (local): the left eye's technique of the same size; its being on is what says effects are wanted.
+void SetEffects(reshade::api::effect_runtime* rt, reshade::api::effect_technique right, reshade::api::effect_technique left = {0});
 
 // Once a pair, before it begins: may this pair be replayed? Steps the settle.
 bool Wanted(bool inWorld);
