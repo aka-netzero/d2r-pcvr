@@ -39,6 +39,13 @@ thread_local const void* t_taskList = nullptr;
 thread_local uint64_t t_taskBit = 0;   // what t_taskList was last marked with
 std::unordered_map<const void*, bool> listDraws;   // a native list -> it draws (a draw call, indirect or not)
 thread_local const void* t_drawList = nullptr;
+std::vector<std::string> keepNames;   // [stereo] replay_keep_state: tasks whose UAV state the replay must not step
+std::unordered_map<uint64_t, uint32_t> keepRes;   // a resource such a task wrote by UAV -> its last state (D3D12 bits)
+uint32_t D3dState(resource_usage u) {
+    const uint32_t v = uint32_t(u);
+    if (!v || (v & 0x80000000u)) return 0;   // undefined, general, present: COMMON
+    return (v & 0x3FFFu) | ((v & 0x8000u) ? 0x1u : 0u);   // ReShade's bits are D3D12's; a constant buffer is 0x1
+}
 std::map<std::string, std::pair<uint32_t, uint32_t>> skipSeen;   // skipped task -> (lists left out, lists kept: they draw)
 void MarkDraw(command_list* cl) {
     if (!listTagging.load(std::memory_order_relaxed)) return;
@@ -298,8 +305,26 @@ void Report() {
 }
 }  // namespace carry
 
+void OnDestroy(device*, resource r) {
+    if (!listTagging.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(listTaskMutex);
+    keepRes.erase(r.handle);
+}
 void OnBarrier(command_list* cl, uint32_t count, const resource* rs, const resource_usage* olds, const resource_usage* news) {
     Tag(cl, false);
+    if (listTagging.load(std::memory_order_relaxed)) {
+        const bool keepTask = t_task >= 0 && t_task < OutsideTasks && names[t_task][0];
+        std::lock_guard lock(listTaskMutex);
+        bool mine = false;
+        if (keepTask) for (const auto& n : keepNames) if (n == names[t_task]) { mine = true; break; }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!rs[i].handle) continue;
+            auto it = keepRes.find(rs[i].handle);
+            if (it != keepRes.end()) it->second = D3dState(news[i]);
+            else if (mine && (uint32_t(news[i]) & uint32_t(resource_usage::unordered_access)) && !(uint32_t(news[i]) & 0x80000000u))
+                keepRes.emplace(rs[i].handle, D3dState(news[i]));
+        }
+    }
     if (!active.load(std::memory_order_relaxed)) return;
     for (uint32_t i = 0; i < count; ++i) {
         const resource_usage o = olds[i], n = news[i];
@@ -454,6 +479,7 @@ void Register(void (*log)(const char*)) {
         reshade::register_event<reshade::addon_event::draw>(&OnDraw);
         reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexed);
         reshade::register_event<reshade::addon_event::dispatch>(&OnDispatch);
+        reshade::register_event<reshade::addon_event::destroy_resource>(&OnDestroy);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(&OnIndirect);
         reshade::register_event<reshade::addon_event::barrier>(&OnBarrier);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnTargets);
@@ -509,6 +535,32 @@ void EndPair() noexcept {
     }
 }
 
+void KeepStateOf(const char* keep) {
+    std::lock_guard lock(listTaskMutex);
+    keepNames.clear();
+    std::string s = keep ? keep : "";
+    for (size_t at = 0; at <= s.size();) {
+        size_t bar = s.find('|', at); if (bar == std::string::npos) bar = s.size();
+        std::string name = s.substr(at, bar - at);
+        while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        if (!name.empty()) keepNames.push_back(name);
+        at = bar + 1;
+    }
+    std::string all;
+    for (const auto& n : keepNames) all += (all.empty() ? "" : ", ") + n;
+    char line[400]; std::snprintf(line, sizeof line, "Frame replay: state kept across the right eye's replay (saved before, put back after) for: %s", all.empty() ? "none" : all.c_str());
+    Say(line);
+}
+void KeptState(std::vector<std::pair<void*, uint32_t>>& out, bool addRef) {
+    out.clear();
+    std::lock_guard lock(listTaskMutex);
+    for (const auto& [h, st] : keepRes) {
+        auto* r = reinterpret_cast<IUnknown*>(uintptr_t(h));
+        if (addRef) r->AddRef();
+        out.emplace_back(r, st);
+    }
+}
 void EnableListTasks(const char* skip) {
     {
         std::lock_guard lock(listTaskMutex);

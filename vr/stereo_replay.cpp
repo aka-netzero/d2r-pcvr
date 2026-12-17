@@ -20,6 +20,8 @@
 #include <reshade.hpp>
 
 #include <algorithm>
+#include <unordered_map>
+#include <cstring>
 #include <atomic>
 #include <cstdarg>
 #include <mutex>
@@ -477,6 +479,74 @@ bool Submit(ID3D12CommandQueue* q) {
     if (!point.f) point.v = UINT64_MAX; // submitted without a usable fence: never reset this allocator
     return point.f != nullptr;
 }
+
+// Local (2026-12-17): state that must step once a pair ([stereo] replay_keep_state, taskgpu::KeptState). The
+// right eye's replay runs the left's lists again with the left's time step: a simulation in them (the grass) would
+// step twice. Saved after the left pass, put back after the replay: the right eye draws with one more step (a
+// frame ahead, invisible), the next left pass starts from where the left eye left it.
+struct KeptCopy { ID3D12Resource* backup = nullptr; D3D12_RESOURCE_DESC desc{}; };
+std::unordered_map<void*, KeptCopy> g_keptCopies;
+std::vector<std::pair<void*, uint32_t>> g_kept;   // this pair's (resources, referenced until the restore is done)
+std::vector<ID3D12Resource*> g_keptHeld;          // the last pair's references, dropped once its restore ran
+Pt g_keptDone{};
+uint64_t g_keptBytes = 0;
+uint32_t g_keptSaid = 0;
+bool KeepableDesc(const D3D12_RESOURCE_DESC& d) {
+    if (d.SampleDesc.Count > 1 || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return false;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return d.Width <= (512ull << 20);
+    return d.Width <= 1024 && d.Height <= 1024;   // not an eye-sized picture: those are the eye's own
+}
+void KeptBarrier(ID3D12GraphicsCommandList* l, ID3D12Resource* r, uint32_t from, uint32_t to, std::vector<D3D12_RESOURCE_BARRIER>& out) {
+    if (from == to) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATES(from);
+    b.Transition.StateAfter = D3D12_RESOURCE_STATES(to);
+    out.push_back(b);
+    (void)l;
+}
+// save: resource -> backup; else backup -> resource. Backups live in COPY_DEST between pairs.
+bool KeptCopyAll(bool save) {
+    if (g_kept.empty() || !g_dev) return false;
+    ID3D12GraphicsCommandList* l = Open();
+    std::vector<D3D12_RESOURCE_BARRIER> pre, post;
+    std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> copies;
+    for (const auto& [ptr, st] : g_kept) {
+        auto* r = static_cast<ID3D12Resource*>(ptr);
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        if (!KeepableDesc(d)) continue;
+        KeptCopy& k = g_keptCopies[ptr];
+        if (k.backup && std::memcmp(&k.desc, &d, sizeof d) != 0) { k.backup->Release(); k.backup = nullptr; }
+        if (!k.backup) {
+            if (!save) continue;
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC bd = d;
+            bd.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+            if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&k.backup)))) { k.backup = nullptr; continue; }
+            k.desc = d;
+            g_keptBytes += d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : uint64_t(d.Width) * d.Height * 8;
+        }
+        const uint32_t use = save ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
+        KeptBarrier(l, r, st, use, pre);
+        KeptBarrier(l, r, use, st, post);
+        if (!save) { KeptBarrier(l, k.backup, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, pre);
+                     KeptBarrier(l, k.backup, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST, post); }
+        copies.emplace_back(save ? r : k.backup, save ? k.backup : r);
+    }
+    if (!pre.empty()) l->ResourceBarrier(UINT(pre.size()), pre.data());
+    for (const auto& [src, dst] : copies) l->CopyResource(dst, src);
+    if (!post.empty()) l->ResourceBarrier(UINT(post.size()), post.data());
+    Submit(g_direct);
+    if (g_keptSaid < 3 && save) {
+        ++g_keptSaid;
+        LogF("vrcam: replay - kept state: %zu resource(s) saved before the right eye and put back after (%.1f MB of copies)",
+             copies.size(), g_keptBytes / 1048576.0);
+    }
+    return !copies.empty();
+}
 // One eye's camera values into the slots, on the direct queue.
 bool CopySlots(int eye) {
     if (eye == 0) g_leftCopied = 0;
@@ -786,6 +856,12 @@ bool RightFromLeft() {
     }
     std::unique_lock gpu(g_gpuMx);
     if (!CopySlots(1)) { ++g_statFails; return false; }   // the right eye's camera into the slots, before the replay
+    {   // Local: the last pair's kept references go once its restore has run; this pair's state saved.
+        if (!g_keptHeld.empty()) { WaitFor(g_keptDone, 2000); for (auto* r : g_keptHeld) r->Release(); g_keptHeld.clear(); }
+        taskgpu::KeptState(g_kept, true);
+        for (const auto& kv : g_kept) g_keptHeld.push_back(static_cast<ID3D12Resource*>(kv.first));
+        KeptCopyAll(true);
+    }
     {   // Local: the render tasks that step a simulation (grass, fluids) ran for the left eye already; again they would
         // step it twice a frame. Left out, the right eye draws with the state the left eye made, as two passes do.
         static uint32_t told = 0;
@@ -825,6 +901,7 @@ bool RightFromLeft() {
         prev = q;
     }
     if (prev && prev != g_direct && !GpuWait(g_direct, SignalOn(prev))) return false;
+    if (KeptCopyAll(false)) g_keptDone = g_allocDone[g_openAlloc];   // the state back as the left pass left it
     gpu.unlock();   // (the present below runs ReShade's and the transport's callbacks)
     g_statSubmitUs += UsNow() - t0;
     g_statLists += (uint32_t)subs.size();

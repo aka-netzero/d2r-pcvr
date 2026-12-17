@@ -10,6 +10,8 @@
 // The render task hooks (vr/render_task_hooks.cpp) say which task a thread is in; they go in with the draw sampler
 // ([debug] draw_sampler), so a capture wants both.
 #pragma once
+#include <vector>
+#include <utility>
 #include <cstdint>
 
 namespace taskgpu {
@@ -35,4 +37,8 @@ namespace taskgpu {
 // The render task hooks must be in for the names (vr/render_task_hooks.cpp).
 void EnableListTasks(const char* skipNames);
 bool ReplaySkips(const void* list) noexcept;
+// [stereo] replay_keep_state: the resources these tasks write by UAV (their simulation state) and the state each was
+// left in; Replay saves them before the right eye's replay and puts them back after, so the state steps once a pair.
+void KeepStateOf(const char* names);
+void KeptState(std::vector<std::pair<void*, uint32_t>>& out, bool addRef);   // pointers are ID3D12Resource*
 }  // namespace taskgpu
