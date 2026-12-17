@@ -468,6 +468,13 @@ std::vector<ID3D12Resource*> g_keptHeld;          // the last pair's references,
 Pt g_keptDone{};
 uint64_t g_keptBytes = 0;
 uint32_t g_keptSaid = 0;
+std::vector<ID3D12Resource*> g_keptRetired;   // backups no longer matching: released once the last restore is done
+// Field by field: D3D12_RESOURCE_DESC has padding (after Dimension) that GetDesc does not clear - compared as bytes
+// it never matched, and the backup was released and made again each pair while the GPU still copied into it.
+bool SameDesc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
+    return a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height && a.DepthOrArraySize == b.DepthOrArraySize &&
+           a.MipLevels == b.MipLevels && a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count && a.Layout == b.Layout;
+}
 bool KeepableDesc(const D3D12_RESOURCE_DESC& d) {
     if (d.SampleDesc.Count > 1 || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return false;
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return d.Width <= (512ull << 20);
@@ -495,7 +502,7 @@ bool KeptCopyAll(bool save) {
         const D3D12_RESOURCE_DESC d = r->GetDesc();
         if (!KeepableDesc(d)) continue;
         KeptCopy& k = g_keptCopies[ptr];
-        if (k.backup && std::memcmp(&k.desc, &d, sizeof d) != 0) { k.backup->Release(); k.backup = nullptr; }
+        if (k.backup && !SameDesc(k.desc, d)) { g_keptRetired.push_back(k.backup); k.backup = nullptr; if (!save) continue; }
         if (!k.backup) {
             if (!save) continue;
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -826,8 +833,26 @@ bool RightFromLeft() {
     std::unique_lock gpu(g_gpuMx);
     CopySlots(1);   // the right eye's camera into the slots, before the replay
     {   // Local: the last pair's kept references go once its restore has run; this pair's state saved.
-        if (!g_keptHeld.empty()) { WaitFor(g_keptDone, 2000); for (auto* r : g_keptHeld) r->Release(); g_keptHeld.clear(); }
+        if (!g_keptHeld.empty() || !g_keptRetired.empty()) {
+            WaitFor(g_keptDone, 2000);
+            for (auto* r : g_keptHeld) r->Release();
+            g_keptHeld.clear();
+            for (auto* r : g_keptRetired) r->Release();
+            g_keptRetired.clear();
+        }
         taskgpu::KeptState(g_kept, true);
+        // Backups of resources the game no longer has (an area changed): retired, freed after the next restore.
+        for (auto it = g_keptCopies.begin(); it != g_keptCopies.end();) {
+            const bool live = std::any_of(g_kept.begin(), g_kept.end(), [&](const auto& kv) { return kv.first == it->first; });
+            if (live) { ++it; continue; }
+            if (it->second.backup) {
+                g_keptRetired.push_back(it->second.backup);
+                const D3D12_RESOURCE_DESC& d = it->second.desc;
+                const uint64_t b = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : uint64_t(d.Width) * d.Height * 8;
+                g_keptBytes = g_keptBytes > b ? g_keptBytes - b : 0;
+            }
+            it = g_keptCopies.erase(it);
+        }
         for (const auto& kv : g_kept) g_keptHeld.push_back(static_cast<ID3D12Resource*>(kv.first));
         KeptCopyAll(true);
     }
