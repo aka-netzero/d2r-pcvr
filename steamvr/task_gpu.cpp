@@ -23,12 +23,14 @@ using namespace reshade::api;
 constexpr uint32_t Slots = 4096;        // lists in flight: two timestamps each
 constexpr uint32_t Lag = 8;             // pairs before a list's timestamps are read
 constexpr int MaxTasks = 32;
+constexpr int OutsideTasks = 30;     // a list recorded during an eye pass, but not inside one of the game's render tasks
+constexpr int BetweenPasses = 31;    // a list recorded outside both eye passes: counted under the eye that went last
 
 void (*logger)(const char*) = nullptr;
 void Say(const char* s) { if (logger) logger(s); }
 
 std::atomic<bool> active{false};        // a capture runs: lists are timed
-std::atomic<int> eyeNow{-1};
+std::atomic<int> eyeNow{-1}, lastEye{0};
 thread_local int t_task = -1;
 
 // The GPU side, made from the first timed list's device.
@@ -39,7 +41,9 @@ const uint64_t* stamps = nullptr;       // the readback buffer, mapped for good
 double msPerTick = 0;
 std::atomic<bool> ready{false}, failed{false};
 
-struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; };
+struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; std::atomic<int8_t> queue{-1}; };
+// Every timed span by the queue it ran on (direct 0, compute 2), for how busy the GPU really was: [queue] start, end ticks.
+std::vector<std::pair<uint64_t, uint64_t>> spans[3];
 SlotInfo info[Slots];                   // state: 0 free, 1 started, 2 closed (resolve recorded)
 std::atomic<uint32_t> nextSlot{0};
 std::atomic<uint32_t> pairNow{0};
@@ -133,7 +137,7 @@ bool Setup(ID3D12GraphicsCommandList* list) {
 // many draws after the first cost one compare.
 thread_local ID3D12GraphicsCommandList* t_tagged = nullptr;
 void Tag(command_list* cl, bool reset) {
-    if (!active.load(std::memory_order_relaxed) || t_task < 0 || failed.load()) return;
+    if (!active.load(std::memory_order_relaxed) || failed.load()) return;
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     if (!list || (!reset && list == t_tagged)) return;
     t_tagged = list;
@@ -142,12 +146,13 @@ void Tag(command_list* cl, bool reset) {
     const D3D12_COMMAND_LIST_TYPE type = list->GetType();
     if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) { nType.fetch_add(1); return; }
     if (!Setup(list)) return;
-    const int eye = eyeNow.load(std::memory_order_relaxed);
-    if (eye < 0) { nNoEye.fetch_add(1); return; }
+    int eye = eyeNow.load(std::memory_order_relaxed);
+    int bucket = t_task >= 0 ? t_task : OutsideTasks;
+    if (eye < 0) { nNoEye.fetch_add(1); eye = lastEye.load(std::memory_order_relaxed); bucket = BetweenPasses; }
     uint32_t slot = nextSlot.fetch_add(1) % Slots;
     uint32_t expected = 0;
     if (!info[slot].state.compare_exchange_strong(expected, 1)) { ++dropped; return; }   // still in flight: skip this list
-    info[slot].pair = pairNow.load(); info[slot].task = int8_t(t_task); info[slot].eye = int8_t(eye);
+    info[slot].pair = pairNow.load(); info[slot].task = int8_t(bucket); info[slot].eye = int8_t(eye); info[slot].queue.store(-1);
     { std::lock_guard lock(listMutex); open[list] = slot; }
     list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2); nStart.fetch_add(1);
 }
@@ -167,12 +172,13 @@ void OnExecute(command_queue* q, command_list* cl) {
     if (!active.load(std::memory_order_relaxed) && !drain.load(std::memory_order_relaxed)) return;
     nExecAll.fetch_add(1, std::memory_order_relaxed);
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
-    bool tagged = false;
-    { std::lock_guard lock(listMutex); tagged = closedTagged.erase(list) > 0; }
-    if (!tagged) return;
+    uint32_t slot = UINT32_MAX;
+    { std::lock_guard lock(listMutex); auto it = closedTagged.find(list); if (it != closedTagged.end()) { slot = it->second; closedTagged.erase(it); } }
+    if (slot == UINT32_MAX) return;
     ++nExecTagged;
     const uint32_t t = uint32_t(reinterpret_cast<ID3D12CommandQueue*>(q->get_native())->GetDesc().Type);
     ++nExecQ[t < 4 ? t : 3];
+    info[slot].queue.store(int8_t(t), std::memory_order_relaxed);
 }
 void OnPipeline(command_list* cl, pipeline_stage, pipeline) { Tag(cl, false); }
 bool OnBeginPass(command_list* cl, uint32_t, const render_pass_render_target_desc*, const render_pass_depth_stencil_desc*, render_pass_flags) { Tag(cl, false); return false; }
@@ -193,7 +199,11 @@ void Harvest(bool all) {
         if (!st || (!all && now - i.pair < Lag)) continue;
         if (st == 2 && i.task >= 0 && i.task < MaxTasks && (i.eye == 0 || i.eye == 1)) {
             const uint64_t a = stamps[s * 2], b = stamps[s * 2 + 1];
-            if (a && b > a && double(b - a) * msPerTick < 200.0) { sumMs[i.eye][i.task] += double(b - a) * msPerTick; ++lists[i.eye][i.task]; ++nOk; }
+            if (a && b > a && double(b - a) * msPerTick < 200.0) {
+                sumMs[i.eye][i.task] += double(b - a) * msPerTick; ++lists[i.eye][i.task]; ++nOk;
+                const int q = i.queue.load(std::memory_order_relaxed);
+                if (q == 0 || q == 2) spans[q].emplace_back(a, b);
+            }
             else if (!a || !b) { ++nZero; if (!a) ++nZeroA; if (!b) ++nZeroB; } else ++nBad;
         }
         if (st == 1 && now - i.pair > 4 * Lag) ++nStale;
@@ -224,8 +234,50 @@ void Report() {
                       r, pairsCaptured ? double(lists[1][t]) / pairsCaptured : 0, l - r);
         Say(line);
     }
-    std::snprintf(line, sizeof line, "Frame task GPU: sum of the tasks' spans: left %.3f ms, right %.3f ms (lists outside the render tasks are not in these)", total[0], total[1]);
+    std::snprintf(line, sizeof line, "Frame task GPU: sum of the spans: left %.3f ms, right %.3f ms a pair", total[0], total[1]);
     Say(line);
+    // How busy the GPU was with the game's lists: the union of the spans on each queue, against the time from the first
+    // span's start to the last one's end. What is not covered is the GPU idle, or busy with work the game did not
+    // submit through its own queues (this mod's compositor copies, SteamVR, the headset's video encoder).
+    uint64_t first = UINT64_MAX, last = 0; double busy[3] = {};
+    std::vector<std::pair<uint64_t, uint64_t>> all;
+    for (int q : {0, 2}) {
+        auto& v = spans[q];
+        std::sort(v.begin(), v.end());
+        uint64_t s = 0, e = 0;
+        for (const auto& p : v) {
+            if (p.first > e) { if (e) busy[q] += double(e - s) * msPerTick; s = p.first; e = p.second; } else if (p.second > e) e = p.second;
+            first = std::min(first, p.first); last = std::max(last, p.second);
+        }
+        if (e) busy[q] += double(e - s) * msPerTick;
+        all.insert(all.end(), v.begin(), v.end());
+    }
+    std::sort(all.begin(), all.end());
+    double either = 0; { uint64_t s = 0, e = 0; for (const auto& p : all) { if (p.first > e) { if (e) either += double(e - s) * msPerTick; s = p.first; e = p.second; } else if (p.second > e) e = p.second; } if (e) either += double(e - s) * msPerTick; }
+    if (last > first && pairsCaptured) {
+        const double wall = double(last - first) * msPerTick, perPair = wall / pairsCaptured;
+        std::snprintf(line, sizeof line, "Frame task GPU: busy with the game's lists: direct queue %.2f ms a pair, compute %.2f, either %.2f, of %.2f ms a pair (%.0f%%); the rest (%.2f ms) the GPU was idle or on work outside the game's queues",
+                      busy[0] / pairsCaptured, busy[2] / pairsCaptured, either / pairsCaptured, perPair, 100.0 * either / wall, perPair - either / pairsCaptured);
+        Say(line);
+    }
+    // The gaps on the direct queue, by size: many small ones are the GPU waiting on the CPU between lists; one large
+    // one a pair is a wait for something else (the CPU's frame, the headset).
+    {
+        auto& v = spans[0];
+        uint64_t e = 0; double gapMs[5] = {}; uint32_t gapN[5] = {};
+        const double edges[4] = {0.05, 0.5, 2.0, 5.0};
+        for (const auto& p : v) {
+            if (e && p.first > e) {
+                const double g = double(p.first - e) * msPerTick; int k = 0; while (k < 4 && g >= edges[k]) ++k;
+                gapMs[k] += g; ++gapN[k];
+            }
+            e = std::max(e, p.second);
+        }
+        const double n = pairsCaptured ? double(pairsCaptured) : 1.0;
+        std::snprintf(line, sizeof line, "Frame task GPU: direct-queue gaps a pair (count, ms): <0.05 ms %.1f/%.2f | 0.05-0.5 %.1f/%.2f | 0.5-2 %.1f/%.2f | 2-5 %.1f/%.2f | >5 %.1f/%.2f",
+                      gapN[0] / n, gapMs[0] / n, gapN[1] / n, gapMs[1] / n, gapN[2] / n, gapMs[2] / n, gapN[3] / n, gapMs[3] / n, gapN[4] / n, gapMs[4] / n);
+        Say(line);
+    }
 }
 std::once_flag registered;
 }  // namespace
@@ -254,6 +306,9 @@ void Request(unsigned request, unsigned pairs) {
     last = request;
     if (!request) { active = false; return; }
     std::memset(sumMs, 0, sizeof sumMs); std::memset(lists, 0, sizeof lists);
+    for (auto& v : spans) v.clear();
+    std::strcpy(names[OutsideTasks], "(eye pass, outside the render tasks)");
+    std::strcpy(names[BetweenPasses], "(outside the eye passes, after this eye)");
     pairsCaptured = 0; dropped = 0; remaining = pairs ? pairs : 360; drain = 0;
     for (auto* c : {&nReset, &nNoEye, &nType, &nStart, &nCloseCalls, &nCloseMatched, &nOk, &nZero, &nBad, &nStale, &nExecAll, &nExecTagged, &nExecQ[0], &nExecQ[1], &nExecQ[2], &nExecQ[3], &nZeroA, &nZeroB, &nReclosed}) c->store(0);
     active = true;
@@ -262,7 +317,7 @@ void Request(unsigned request, unsigned pairs) {
 }
 bool Active() noexcept { return active.load(std::memory_order_relaxed); }
 void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
-    if (index >= MaxTasks) { t_task = -1; return; }
+    if (index >= OutsideTasks) { t_task = -1; return; }
     t_task = index; t_tagged = nullptr;
     if (!names[index][0] && namePointer > 0x10000) {
         char buffer[64] = {};
@@ -274,7 +329,7 @@ void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
     }
 }
 void TaskLeave() noexcept { t_task = -1; t_tagged = nullptr; }
-void SetEye(int eye) noexcept { eyeNow.store(eye, std::memory_order_relaxed); }
+void SetEye(int eye) noexcept { if (eye >= 0) lastEye.store(eye, std::memory_order_relaxed); eyeNow.store(eye, std::memory_order_relaxed); }
 void EndPair() noexcept {
     pairNow.fetch_add(1);
     if (active.load()) {
