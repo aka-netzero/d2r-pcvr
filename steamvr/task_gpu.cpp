@@ -152,7 +152,17 @@ void Tag(command_list* cl, bool reset) {
     list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2); nStart.fetch_add(1);
 }
 
-void OnReset(command_list* cl) { Tag(cl, true); }
+// ReShade calls this BEFORE the list's Reset (reshade_events.hpp): a stamp written here lands in the old contents and
+// is wiped. So the start stamp waits for the list's first command after it (Tag from the events below).
+void OnReset(command_list* cl) {
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
+    if (list == t_tagged) t_tagged = nullptr;
+}
+void OnBarrier(command_list* cl, uint32_t, const resource*, const resource_usage*, const resource_usage*) { Tag(cl, false); }
+void OnTargets(command_list* cl, uint32_t, const resource_view*, resource_view) { Tag(cl, false); }
+bool OnClearDepth(command_list* cl, resource_view, const float*, const uint8_t*, uint32_t, const rect*) { Tag(cl, false); return false; }
+bool OnClearColor(command_list* cl, resource_view, const float*, uint32_t, const rect*) { Tag(cl, false); return false; }
+bool OnCopy(command_list* cl, resource, resource) { Tag(cl, false); return false; }
 void OnExecute(command_queue* q, command_list* cl) {
     if (!active.load(std::memory_order_relaxed) && !drain.load(std::memory_order_relaxed)) return;
     nExecAll.fetch_add(1, std::memory_order_relaxed);
@@ -231,6 +241,11 @@ void Register(void (*log)(const char*)) {
         reshade::register_event<reshade::addon_event::draw>(&OnDraw);
         reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexed);
         reshade::register_event<reshade::addon_event::dispatch>(&OnDispatch);
+        reshade::register_event<reshade::addon_event::barrier>(&OnBarrier);
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnTargets);
+        reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(&OnClearDepth);
+        reshade::register_event<reshade::addon_event::clear_render_target_view>(&OnClearColor);
+        reshade::register_event<reshade::addon_event::copy_resource>(&OnCopy);
     });
 }
 void Request(unsigned request, unsigned pairs) {
