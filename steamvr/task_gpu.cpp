@@ -37,6 +37,17 @@ std::unordered_map<const void*, uint64_t> listTask;   // a native list -> the re
 std::vector<std::string> skipNames;
 thread_local const void* t_taskList = nullptr;
 thread_local uint64_t t_taskBit = 0;   // what t_taskList was last marked with
+std::unordered_map<const void*, bool> listDraws;   // a native list -> it draws (a draw call, indirect or not)
+thread_local const void* t_drawList = nullptr;
+std::map<std::string, std::pair<uint32_t, uint32_t>> skipSeen;   // skipped task -> (lists left out, lists kept: they draw)
+void MarkDraw(command_list* cl) {
+    if (!listTagging.load(std::memory_order_relaxed)) return;
+    const void* l = reinterpret_cast<const void*>(cl->get_native());
+    if (!l || l == t_drawList) return;
+    t_drawList = l;
+    std::lock_guard lock(listTaskMutex);
+    listDraws[l] = true;
+}
 std::atomic<int> eyeNow{-1}, lastEye{0};
 thread_local int t_task = -1;
 
@@ -175,7 +186,8 @@ void OnReset(command_list* cl) {
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     if (list == t_tagged) t_tagged = nullptr;
     if (list == t_taskList) t_taskList = nullptr;
-    if (listTagging.load(std::memory_order_relaxed)) { std::lock_guard lock(listTaskMutex); listTask.erase(list); }   // reused: not that task's any more
+    if (list == t_drawList) t_drawList = nullptr;
+    if (listTagging.load(std::memory_order_relaxed)) { std::lock_guard lock(listTaskMutex); listTask.erase(list); listDraws.erase(list); }   // reused: not that task's any more
 }
 // --- What each pass carries over to the next ([debug] task_gpu; local, 2026-12-17) ---------------------------------
 // For Replay (vr/stereo_replay.h): running the left pass's lists again for the right eye is safe for work that only
@@ -326,8 +338,13 @@ void OnExecute(command_queue* q, command_list* cl) {
 }
 void OnPipeline(command_list* cl, pipeline_stage, pipeline) { Tag(cl, false); }
 bool OnBeginPass(command_list* cl, uint32_t, const render_pass_render_target_desc*, const render_pass_depth_stencil_desc*, render_pass_flags) { Tag(cl, false); return false; }
-bool OnDraw(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) { Tag(cl, false); return false; }
-bool OnDrawIndexed(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Tag(cl, false); return false; }
+bool OnDraw(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) { Tag(cl, false); MarkDraw(cl); return false; }
+bool OnDrawIndexed(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Tag(cl, false); MarkDraw(cl); return false; }
+bool OnIndirect(command_list* cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t) {
+    Tag(cl, false);
+    if (type != indirect_command::dispatch) MarkDraw(cl);   // unknown (ExecuteIndirect's) counts as a draw: kept
+    return false;
+}
 bool OnDispatch(command_list* cl, uint32_t, uint32_t, uint32_t) { Tag(cl, false); return false; }
 
 void Harvest(bool all) {
@@ -437,6 +454,7 @@ void Register(void (*log)(const char*)) {
         reshade::register_event<reshade::addon_event::draw>(&OnDraw);
         reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexed);
         reshade::register_event<reshade::addon_event::dispatch>(&OnDispatch);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(&OnIndirect);
         reshade::register_event<reshade::addon_event::barrier>(&OnBarrier);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnTargets);
         reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(&OnClearDepth);
@@ -518,13 +536,27 @@ bool ReplaySkips(const void* list) noexcept {
     // Only a list ALL of whose commands came from skipped tasks: one that also draws for the eye must run.
     const auto it = listTask.find(list);
     if (it == listTask.end() || !it->second || (it->second >> 63)) return false;
+    int first = -1;
     for (int t = 0; t < OutsideTasks; ++t) {
         if (!(it->second >> t & 1)) continue;
         bool skip = false;
         for (const auto& n : skipNames) if (names[t][0] && n == names[t]) { skip = true; break; }
         if (!skip) return false;
+        if (first < 0) first = t;
     }
-    return true;
+    // A list that draws is run again whatever its task: a draw may land in the eye's picture, and the right eye
+    // must never lack what the left has. Only compute and copies (a simulation's steps) are left out.
+    const bool draws = listDraws.count(list) != 0;
+    auto& seen = skipSeen[first >= 0 ? names[first] : "?"];
+    const uint32_t before = seen.first + seen.second;
+    (draws ? seen.second : seen.first)++;
+    if (before < 4 || before == 600) {
+        char line[300];
+        std::snprintf(line, sizeof line, "Frame replay: %s - %u list(s) left out of the right eye, %u run again (they draw)",
+                      first >= 0 ? names[first] : "?", seen.first, seen.second);
+        Say(line);
+    }
+    return !draws;
 }
 
 }  // namespace taskgpu
