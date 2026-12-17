@@ -336,6 +336,8 @@ void BeginEye(int eye);
 // drawn turned and moved with the scene's depth; the default). Replay (2) is
 // no longer a choice (vr_settings.h).
 int StereoRendering();
+// Local ([stereo] replay = 1, read at start): Both eyes (0) becomes Replay (2). The replay registers only then.
+void SetReplayUnlocked(bool on);
 // [render] defer_gpu_wait: frames end without waiting for the GPU.
 bool GpuWaitDeferred();
 // The game window's swap chain as ReShade itself calls it (the IDXGISwapChain3 below ReShade's own), while

@@ -13575,6 +13575,12 @@ void TryRegister() {
 #ifdef D2RVR_NATIVE_OPENXR
     // (Stereo rendering: Replay is no longer a choice, so the replay is not
     // registered: its resource, list and present hooks ran in every mode.)
+    // Local: [stereo] replay = 1 brings it back (read at start: its hooks go in before the game makes its device).
+    if (IniB(L"stereo", L"replay", false)) {
+        stereoreplay::Register(&Log, g_replaySettings);
+        framevr::SetReplayUnlocked(true);
+        Log("vrcam: replay - unlocked by [stereo] replay = 1: Both eyes draws the right eye from the left pass");
+    }
     framevr::scenedepth::Register(&Log);
     framevr::lightbounds::Register(&Log);
     framevr::groundstencil::Register(&Log);

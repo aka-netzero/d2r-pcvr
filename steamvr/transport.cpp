@@ -10835,7 +10835,9 @@ bool TakeWorldRecenter() {
     std::lock_guard lock(mutex);const bool take=worldRecenter;worldRecenter=false;return take;
 }
 void RequestStereoCapture(){captureRequested.store(true);}
-int StereoRendering() {return std::clamp(int(std::lround(vrsettings::Read().values[settings::StereoRendering])),0,1);}
+std::atomic<bool> replayUnlocked{false};
+void SetReplayUnlocked(bool on) {replayUnlocked.store(on);}
+int StereoRendering() {const int v=std::clamp(int(std::lround(vrsettings::Read().values[settings::StereoRendering])),0,1);return v==0&&replayUnlocked.load()?2:v;}
 bool GpuWaitDeferred() {return deferredWait.load();}
 bool ReplayReady() {
     std::lock_guard lock(mutex);
