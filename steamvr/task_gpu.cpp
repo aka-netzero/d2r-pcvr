@@ -623,11 +623,12 @@ const char* const Kinds[4] = {"QueryPerformanceCounter", "GetTickCount64", "GetT
 using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*); using Tick64Fn = ULONGLONG(WINAPI*)(); using TickFn = DWORD(WINAPI*)();
 QpcFn origQpc = nullptr; Tick64Fn origTick64 = nullptr; TickFn origTick = nullptr, origTime = nullptr;
 thread_local bool t_in = false;
+std::atomic<uint64_t> outside{0};   // D2R.exe's calls outside the passes: proof the hooks see the game at all
 void Note(void* ret, int kind) {
-    const int e = pass.load(std::memory_order_relaxed);
-    if (e < 0 || t_in) return;
     const uintptr_t r = reinterpret_cast<uintptr_t>(ret);
-    if (r < base || r >= end) return;
+    if (r < base || r >= end || t_in) return;
+    const int e = pass.load(std::memory_order_relaxed);
+    if (e < 0) { outside.fetch_add(1, std::memory_order_relaxed); return; }
     t_in = true;
     { std::lock_guard lock(mx); ++calls[uint64_t(r - base) * 4 + kind][e & 1]; }
     t_in = false;
@@ -658,9 +659,9 @@ void Report() {
     std::vector<std::pair<uint64_t, std::pair<uint64_t, std::array<uint64_t, 2>>>> v;
     uint64_t p[2];
     { std::lock_guard lock(mx); for (const auto& [k, c] : calls) v.push_back({c[0] + c[1], {k, c}}); calls.clear(); p[0] = passes[0]; p[1] = passes[1]; passes[0] = passes[1] = 0; }
-    char line[260];
-    std::snprintf(line, sizeof line, "Frame clock probe: 10 s - %llu left passes, %llu right; %zu call sites in D2R.exe read the clock inside a pass%s",
-                  (unsigned long long)p[0], (unsigned long long)p[1], v.size(), v.empty() ? " (none: animations follow the held frame time alone)" : "; by calls:");
+    char line[360];
+    std::snprintf(line, sizeof line, "Frame clock probe: 10 s - %llu left passes, %llu right; D2R.exe read the clock %llu times outside the passes (the hooks work if this is not 0); %zu call sites read it inside a pass%s",
+                  (unsigned long long)p[0], (unsigned long long)p[1], (unsigned long long)outside.exchange(0), v.size(), v.empty() ? " (none: animations follow the held frame time alone)" : "; by calls:");
     Say(line);
     std::sort(v.rbegin(), v.rend());
     int shown = 0;
