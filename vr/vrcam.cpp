@@ -1241,6 +1241,8 @@ void LoadSettings() {
     framevr::ConfigureFrameGeneration(IniF(L"render",L"frame_generation",0),IniF(L"render",L"frame_generation_preset",1),IniF(L"render",L"frame_generation_scale",2));
     // A trial, off unless set (steamvr/late_wait.h): with frame generation making frames on SteamVR, the pair's xrWaitFrame after its first eye's draw.
     framevr::ConfigureFrameGenerationLateWait(IniB(L"render",L"frame_generation_late_wait",true));
+    // Local (2026-12-18), off unless set: the same late wait on plain SteamVR (steamvr/late_wait.h Ask::always).
+    framevr::ConfigureLateWait(IniB(L"render",L"late_wait",false));
     // Off unless set: OFXR Bridge's own flight log (steamvr/frame_generation.h ProfileSettings), to see inside it.
     framevr::ConfigureFrameGenerationBridgeLog(IniB(L"render",L"frame_generation_bridge_log",false));
     framevr::ConfigureTurnsFromDrawnEye(IniB(L"stereo",L"turns_from_drawn_eye",true));

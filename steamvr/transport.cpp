@@ -393,6 +393,7 @@ std::atomic<bool> slowFrameLog{false};   // [debug] log_slow_frames: ConfigureSl
 constexpr double SlowFrameMs=50;         // over four 90 Hz frames: a freeze the player feels
 // [render] frame_generation_late_wait (late_wait.h): the frame's xrWaitFrame after the first eye's draw.
 std::atomic<bool> lateWaitWanted{false};
+std::atomic<bool> lateWaitAlways{false};   // local: [render] late_wait - without frame generation too
 // [render] frame_generation_bridge_log: OFXR Bridge's own flight log, from its next start.
 std::atomic<bool> frameGenBridgeLog{false};
 std::atomic<bool> symmetricProjection{true};
@@ -9145,7 +9146,7 @@ void ReplayRight() {
 // frame open, so the two orders only ever change between frames.
 latewait::Plan LateWaitPlan(bool pair,double now) {
     latewait::Ask ask;ask.wanted=lateWaitWanted.load();ask.pair=pair&&!turnFrame&&!replayPair&&StereoRendering()==0;
-    ask.steamVr=runtimeSteamVr.load();ask.nowMs=now;
+    ask.steamVr=runtimeSteamVr.load();ask.always=lateWaitAlways.load();ask.nowMs=now;
     if(ask.wanted){std::lock_guard lock(frameGenMutex);ask.generating=frameGenRead&&frameGenReadout.state==framegen::State::Active;}
     const auto plan=lateWait.Decide(ask);
     if(plan.Late()!=lateWaitOn) {
@@ -11416,6 +11417,10 @@ void ConfigureSteadyPlaces(bool on) {
 void ConfigureFrameGenerationLateWait(bool on) {
     if(lateWaitWanted.exchange(on)!=on)Say(on?"Frame generation: late wait wanted ([render] frame_generation_late_wait=1); used while OFXR Bridge makes frames on SteamVR"
                                              :"Frame generation: late wait not wanted ([render] frame_generation_late_wait=0)");
+}
+void ConfigureLateWait(bool on) {
+    if(lateWaitAlways.exchange(on)!=on)Say(on?"Frame late wait: wanted without frame generation too ([render] late_wait=1) - on SteamVR, a pair's xrWaitFrame after its first eye's draw"
+                                             :"Frame late wait: only with frame generation ([render] late_wait=0)");
 }
 void ConfigureFrameGenerationBridgeLog(bool on) {
     if(frameGenBridgeLog.exchange(on)!=on&&on)Say("Frame generation: OFXR Bridge's flight log wanted ([render] frame_generation_bridge_log=1), from its next start");

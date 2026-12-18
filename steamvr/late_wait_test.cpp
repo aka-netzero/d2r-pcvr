@@ -75,5 +75,25 @@ int main() {
     // A session that only ever saw the doubled period has no shortest to compare with.
     t.Waited(2'000'000'000,D,true);t.Posed(300);
     assert(t.Decide(ask(316)).why==Why::PeriodNotDoubled);
+
+    // [render] late_wait (always): plain SteamVR, no frame generation, the period as SteamVR gives it.
+    {
+        const auto plain=[](double now){Ask a;a.always=a.pair=a.steamVr=true;a.nowMs=now;return a;};
+        Tracker s;
+        assert(s.Decide(plain(0)).why==Why::NoFrameBefore);          // the first frame waits first
+        constexpr int64_t Q=26'600'000;                                  // a period SteamVR gave a slow game
+        s.Waited(3'000'000'000,Q,true);s.Posed(400);
+        auto q=s.Decide(plain(426.6));
+        assert(q.Late()&&q.time==3'000'000'000+Q&&q.period==Q);         // not doubled, no generation: late all the same
+        {auto a=plain(426.6);a.always=false;assert(s.Decide(a).why==Why::KeyOff);}
+        {auto a=plain(426.6);a.always=false;a.wanted=true;assert(s.Decide(a).why==Why::NotGenerating);}
+        {auto a=plain(426.6);a.pair=false;assert(s.Decide(a).why==Why::NotPair);}        // a menu's frame, by turns, replay
+        {auto a=plain(426.6);a.steamVr=false;assert(s.Decide(a).why==Why::NotSteamVr);}
+        assert(s.Decide(plain(400+GapMs)).why==Why::Gap);               // loading, a hitch
+        s.Waited(3'026'600'000,Q,false);s.Posed(426.6);
+        assert(s.Decide(plain(453)).why==Why::NotDrawn);
+        s.Waited(3'053'200'000,Q,true);s.Posed(453);s.Failed();
+        assert(s.Decide(plain(480)).why==Why::NoFrameBefore);
+    }
     return 0;
 }
