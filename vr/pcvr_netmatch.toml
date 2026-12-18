@@ -1,0 +1,10 @@
+# Local addition (2026-12-16): how D2RLoader matches this plugin between a TCP/IP host and client.
+# Without [d2rl] match, D2RLoader compares the DLL's exact bytes, so every rebuild is a different game.
+# With it, it compares the plugin id, version, ABI, flags and the values listed here. Raise netcompat
+# when a change alters gameplay that host and client must agree on (combat, items, monsters, saves):
+# builds with different numbers then refuse each other, as they should.
+[d2r-pcvr-vrcam]
+netcompat = 1
+
+[d2rl]
+match = ["d2r-pcvr-vrcam.netcompat"]

@@ -29,6 +29,7 @@
 #endif
 #include "pcvr_mod_layout.h"
 #include "../steamvr/profile.h"
+#include "../steamvr/task_gpu.h"
 #include "../steamvr/setup_generation.h"
 #include "../steamvr/resource_descriptions.h"
 #include "../steamvr/vr_settings.h"
@@ -79,6 +80,7 @@
 #include <unordered_set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <shlobj.h>
@@ -115,7 +117,8 @@ namespace hud { void SetWorkspaceBand(float top, float bottom); void SetBoardCle
 #include "thread_stats.h"
 #include "draw_sampler_capture.h"   // [debug] draw_sampler: where the draw thread's time goes
 #include "game_patches.h"           // [game_patches]: small changes to the game's render code, between frames
-#include "render_task_hooks.h"      // ... and its render task times: hooks put in by the first capture
+#include "render_task_hooks.h"
+#include "../steamvr/split_record.h"   // local: [render] split_record      // ... and its render task times: hooks put in by the first capture
 #endif
 #include "sigscan.h"
 #include "mat4.h"
@@ -127,7 +130,7 @@ namespace gamestate { bool StashButtonsShown(); }   // the stash panel is up (st
 namespace nativeui { uint32_t DesktopPoseUnit(uint64_t session); }
 namespace gamestate { bool ToggleMenus(); }
 namespace gamestate { uint32_t MenuEpoch(); }
-namespace gamestate { void Init(const D2RL::PluginContext* ctx); void Tick(); uint32_t WeaponClass(); uint32_t WeaponSet(); uint32_t WeaponType(); uint32_t HandsHeld(); uint32_t TwoHanded(); uint32_t WeaponHand(); uint32_t HandsKey(); bool MenuOpen(); int ObjectLight(uint32_t txt, uint32_t mode, float rgb[3]); uint64_t LocalPlayer(); void SetViewMode(uint32_t mode); bool AutoMapOpen(); bool SetAutoMap(bool open); void PollPlate(); bool PlateRect(int32_t out[4]); }
+namespace gamestate { void Init(const D2RL::PluginContext* ctx); void Tick(); void SetChatShift(int units); uint32_t WeaponClass(); uint32_t WeaponSet(); uint32_t WeaponType(); uint32_t HandsHeld(); uint32_t TwoHanded(); uint32_t WeaponHand(); uint32_t HandsKey(); bool MenuOpen(); int ObjectLight(uint32_t txt, uint32_t mode, float rgb[3]); uint64_t LocalPlayer(); void SetViewMode(uint32_t mode); bool AutoMapOpen(); bool SetAutoMap(bool open); void PollPlate(); bool PlateRect(int32_t out[4]); }
 namespace gamestate { void KeepNpcBoxOnCanvas(); }   // d2rcam::SetBeforePanels
 namespace gamestate {bool LeftShield();}
 #ifdef D2RVR_NATIVE_OPENXR
@@ -1210,6 +1213,9 @@ void DrawSamplerSetting(unsigned request, float seconds, const wchar_t* tasks, c
 void LoadSettings() {
     #ifdef D2RVR_NATIVE_OPENXR
     framevr::profile::Request(GetPrivateProfileIntW(L"debug",L"profile_capture",0,g_iniPath));
+    taskgpu::Request(GetPrivateProfileIntW(L"debug",L"task_gpu",0,g_iniPath),GetPrivateProfileIntW(L"debug",L"task_gpu_pairs",360,g_iniPath));   // local: steamvr/task_gpu.h
+    taskgpu::SetSteps(GetPrivateProfileIntW(L"debug",L"task_gpu_steps",0,g_iniPath)!=0,GetPrivateProfileIntW(L"debug",L"shader_dump",0,g_iniPath)!=0);
+    taskgpu::ConfigureClockProbe(GetPrivateProfileIntW(L"debug",L"clock_probe",0,g_iniPath)!=0);   // local: does drawing read the clock?   // local: the steps inside the lists
     billboards::ConfigurePortalCenters(IniB(L"debug",L"portal_centers",true));
     billboards::ConfigureBoneArmorHeight(IniF(L"render",L"bone_armor_height",-1));   // missing: default, just above the floor
     framevr::profile::ConfigureGpu(IniB(L"debug",L"profile_gpu",true));
@@ -1220,9 +1226,27 @@ void LoadSettings() {
     framevr::gpucrash::NoteSetting(GetPrivateProfileIntW(L"debug",L"gpu_crash_report",0,g_iniPath)!=0);
     framevr::ConfigureSymmetricProjection(IniB(L"render",L"symmetric_projection",true));
     framevr::ConfigureSteadyPlaces(IniB(L"render",L"steady_places",true));
+    framevr::ConfigureAsyncSubmit(IniB(L"render",L"async_submit",true));   // local (2026-12-18): xrEndFrame on its own thread
+    {   // local (2026-12-18): [render] split_record - the named render tasks' lists recorded on several threads (steamvr/split_record.h)
+        wchar_t tasksW[256];
+        GetPrivateProfileStringW(L"render",L"split_record_tasks",L"Depth Pass|Forward Pass",tasksW,256,g_iniPath);
+        std::string tasks;for(const wchar_t* ch=tasksW;*ch;++ch)tasks+=*ch>=0x20&&*ch<0x7F?char(*ch):'?';
+        const bool on=IniB(L"render",L"split_record",false)&&!IniB(L"stereo",L"replay",false);   // (Replay hooks the queue itself)
+        splitrec::Configure(on,int(IniF(L"render",L"split_pieces",4)),tasks.c_str(),Log);
+        static bool hooking=false;
+        if(on&&!hooking) {   // the task names come from the hooks on the game's task runner
+            hooking=true;taskgpu::TrackTasks();
+            if(!rendertasks::Install().empty())
+                std::thread([]{for(int i=0;i<1200;++i){Sleep(500);if(rendertasks::Install().empty()){Log("Frame split record: render task hooks in");break;}}}).detach();
+        }
+    }
     framevr::ConfigureFrameGeneration(IniF(L"render",L"frame_generation",0),IniF(L"render",L"frame_generation_preset",1),IniF(L"render",L"frame_generation_scale",2));
     // A trial, off unless set (steamvr/late_wait.h): with frame generation making frames on SteamVR, the pair's xrWaitFrame after its first eye's draw.
     framevr::ConfigureFrameGenerationLateWait(IniB(L"render",L"frame_generation_late_wait",true));
+    // Local (2026-12-18), off unless set: the same late wait on plain SteamVR (steamvr/late_wait.h Ask::always).
+    framevr::ConfigureLateWait(IniB(L"render",L"late_wait",false));
+    // Local (2026-12-18), off unless set: the never-shown part of each eye at the coarsest rate (steamvr/foveation_math.h Unseen).
+    framevr::ConfigureUnseen(IniB(L"render",L"unseen_rate",false),IniF(L"render",L"unseen_margin",.04f));
     // Off unless set: OFXR Bridge's own flight log (steamvr/frame_generation.h ProfileSettings), to see inside it.
     framevr::ConfigureFrameGenerationBridgeLog(IniB(L"render",L"frame_generation_bridge_log",false));
     framevr::ConfigureTurnsFromDrawnEye(IniB(L"stereo",L"turns_from_drawn_eye",true));
@@ -1506,6 +1530,7 @@ void LoadSettings() {
     g_set.bigRadius.store(farobjects::Normalize(IniF(L"render", L"big_radius", framevr::settings::Definitions[framevr::settings::BigObjectDistance].defaultValue)));
     g_set.mouseLook.store(IniB(L"input", L"mouse_look", false));
     g_set.hudHide.store(std::clamp((int)IniF(L"hud", L"hide", 0.0f), 0, 2));
+    gamestate::SetChatShift(std::clamp((int)IniF(L"hud", L"chat_shift", 600.0f), -2000, 3000));   // local fix: the message log off the lens's left edge
     hud::SetHide(g_set.hudHide.load());
     g_set.hudMap.store(std::clamp((int)IniF(L"hud", L"map", 0.0f), 0, 1));
     hud::SetMapMode(g_set.hudMap.load());
@@ -2590,6 +2615,10 @@ struct TableBox { float vp[16]; float hero[3]; bool ok; };
 TableBox g_tableBox{};   // under g_skyLock
 SRWLOCK g_skyLock = SRWLOCK_INIT;
 SkyView g_skyView[2]{};
+// Local: a replayed pair has no right-eye pass to write g_skyView[1] (vr/stereo_replay.h), so the left eye's writes make it:
+// the left camera moved along its own x by the replay's shift, its off-axis term less the replay's. Under g_skyLock.
+std::atomic<bool> g_replaySky{false};
+void ReplaySkyRight();
 
 // The FlatVR screen's angular height, from BodyWalk's own settings file: the
 // game camera's vertical FOV set to it maps the picture onto the screen one to
@@ -3511,7 +3540,7 @@ bool CampfireView(const d2rcam::WorldView& in, float out[16]) {
         for (int i = 0; i < 3; ++i) { sv.axes[i] = view[i*4]; sv.axes[3 + i] = view[i*4 + 1]; sv.axes[6 + i] = view[i*4 + 2]; }
         sv.eyeRel[0] = camPos.x - ground[0]; sv.eyeRel[1] = camPos.y - ground[1]; sv.eyeRel[2] = camPos.z - ground[2];
         memcpy(sv.hero, ground, sizeof sv.hero);
-        sv.axes_ok = true;
+        sv.axes_ok = true; ReplaySkyRight();
         ReleaseSRWLockExclusive(&g_skyLock);
     }
     g_viewBuilds.fetch_add(1);
@@ -3701,7 +3730,7 @@ bool VrViewInner(const d2rcam::WorldView& in, float out[16]) {
         for (int i = 0; i < 3; ++i) { sv.axes[i] = view[i*4]; sv.axes[3 + i] = view[i*4 + 1]; sv.axes[6 + i] = view[i*4 + 2]; }
         sv.eyeRel[0] = camPos.x - L[0]; sv.eyeRel[1] = camPos.y - L[1]; sv.eyeRel[2] = camPos.z - L[2];
         memcpy(sv.hero, L, sizeof sv.hero);
-        sv.axes_ok = true;
+        sv.axes_ok = true; ReplaySkyRight();
         ReleaseSRWLockExclusive(&g_skyLock);
     }
     g_camYaw.store(yaw);
@@ -3794,12 +3823,24 @@ bool VrProjInner(const d2rcam::WorldView& in, float M[16]) {
 #endif
     AcquireSRWLockExclusive(&g_skyLock);
     SkyView& sv = g_skyView[g_eye.load() & 1];
-    sv.proj[0] = M[0]; sv.proj[1] = M[5]; sv.proj[2] = M[8]; sv.proj[3] = M[9]; sv.proj_ok = true;
+    sv.proj[0] = M[0]; sv.proj[1] = M[5]; sv.proj[2] = M[8]; sv.proj[3] = M[9]; sv.proj_ok = true; ReplaySkyRight();
     ReleaseSRWLockExclusive(&g_skyLock);
     return true;
 }
 
 // While attacking along the hand, "under the cursor" is under the hand's ray.
+void ReplaySkyRight() {
+#ifdef D2RVR_NATIVE_OPENXR
+    if (!g_replaySky.load() || (g_eye.load() & 1)) return;
+    const SkyView& l = g_skyView[0];
+    SkyView r = l;
+    const float shift = framevr::ReplayShift();
+    for (int i = 0; i < 3; ++i) r.eyeRel[i] = l.eyeRel[i] + l.axes[i] * shift;   // axes[0..2]: the camera's x in the world
+    r.proj[2] = l.proj[2] - framevr::ReplayProjShift();
+    g_skyView[1] = r;
+#endif
+}
+
 bool VrRay(float origin[3], float dir[3]) {
     if (!g_enabled.load() || !g_aimRay.load()) return false;
     if (!g_aimDown && GetTickCount64() >= g_aimRayUntil.load()) { g_aimRay.store(false); return false; }
@@ -8058,7 +8099,7 @@ void ApplyBackgroundSleep() {
     const bool want = g_set.bgFullSpeed.load();
     int done = 0;
     for (uint64_t rva : kSites) {
-        if (Matches(rva, want ? kZero : kTen, 5) || Matches(rva, kNops, 5)) { ++done; continue; }
+        if (Matches(rva, kNops, 5) || Matches(rva, want ? kZero : kTen, 5)) { ++done; continue; }   // local: NOPs first - the loader logs each failed check as an error
         if (Matches(rva, want ? kTen : kZero, 5) && d2rsig::Patch(rva, want ? kTen : kZero, 5, want ? kZero : kTen, 5)) ++done;
     }
     const int state = done == 2 ? (want ? 1 : 0) : 2;
@@ -8294,9 +8335,9 @@ uintptr_t DrawTurn(int a, bool continued) {
     SetEye(eye);
     framevr::BeginEye(eye);
     d2rcam::Refresh();
-    framevr::drawsampler::EnterPass(eye);
+    framevr::drawsampler::EnterPass(eye); taskgpu::SetEye(eye);
     const uintptr_t r = OrigDrawGameScreen(a);
-    framevr::drawsampler::LeavePass();
+    framevr::drawsampler::LeavePass(); taskgpu::SetEye(-1); if (eye == 1) taskgpu::EndPair();
     const double t1 = pairtime::UsNow();
     framevr::EndPair();
     const double ended = pairtime::UsNow();
@@ -8464,6 +8505,7 @@ uintptr_t HookDrawGameScreen(int a) {
     const bool wantReplay = ReplayWanted();
     framevr::BeginPair(false, wantReplay);
     const bool replay = wantReplay && framevr::ReplayPair();
+    g_replaySky.store(replay);
     if(framevr::TakeWorldRecenter())Recenter();
 #else
     const bool replay = false;
@@ -8499,14 +8541,14 @@ uintptr_t HookDrawGameScreen(int a) {
 #endif
     d2rcam::Refresh();
 #ifdef D2RVR_NATIVE_OPENXR
-    framevr::drawsampler::EnterPass(0);
+    framevr::drawsampler::EnterPass(0); taskgpu::SetEye(0);
 #endif
     gamepatches::EyePass(gamepatches::Pass::First);    // [game_patches] shadows_once, cull_once, present_once: the first of this frame's two draws
     if (replay) gamepatches::KeepPresent();            // a replayed right eye is not a second draw: this pass's present is the pair's
     const uintptr_t leftR = OrigDrawGameScreen(a);
     gamepatches::EyePass(gamepatches::Pass::Alone);
 #ifdef D2RVR_NATIVE_OPENXR
-    framevr::drawsampler::LeavePass();
+    framevr::drawsampler::LeavePass(); taskgpu::SetEye(-1);
 #endif
     const double t1 = pairtime::UsNow();
 #ifdef D2RVR_NATIVE_OPENXR
@@ -8537,13 +8579,13 @@ uintptr_t HookDrawGameScreen(int a) {
     const bool replayed = false;
 #endif
 #ifdef D2RVR_NATIVE_OPENXR
-    if (!replayed) framevr::drawsampler::EnterPass(1);
+    if (!replayed) { framevr::drawsampler::EnterPass(1); taskgpu::SetEye(1); }
 #endif
     if (!replayed) gamepatches::EyePass(gamepatches::Pass::Second);   // the same game frame drawn again: what the first left may be kept
     const uintptr_t r = replayed ? leftR : OrigDrawGameScreen(a);
     gamepatches::EyePass(gamepatches::Pass::Alone);
 #ifdef D2RVR_NATIVE_OPENXR
-    framevr::drawsampler::LeavePass();
+    framevr::drawsampler::LeavePass(); taskgpu::SetEye(-1); taskgpu::EndPair();
 #endif
     *dt = keep; *rawDt = keepRaw;
     const double t2 = pairtime::UsNow();
@@ -9663,6 +9705,20 @@ void DrawSamplerSetting(unsigned request, float seconds, const wchar_t* tasks, c
     // The render tasks' times: the hooks on the game's task runner and drain go in with the first capture
     // asked for (a session without one never has them); what could not be hooked is said in the report.
     options.tasksNote = rendertasks::Install();
+    // Local fix (2026-12-15): at the game's start the render code is not decrypted yet (D2R.exe is packed; the bytes
+    // appear once that code first runs), so the check above fails although this build has the same code at the same
+    // place (the sampler's stacks show the drain, 0xF1BD50). Try again every half second for 10 minutes.
+    if (!options.tasksNote.empty()) {
+        static std::atomic<bool> retrying{false};
+        if (!retrying.exchange(true))
+            std::thread([] {
+                for (int i = 0; i < 1200; ++i) {
+                    Sleep(500);
+                    if (rendertasks::Install().empty()) { Log("Frame draw sampler: render task hooks in on a later try (the game's render code was not decrypted at start)"); break; }
+                }
+                retrying = false;
+            }).detach();
+    }
     for (const wchar_t* c = tasks; c && *c; ++c) options.watch += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';   // task names are plain text
     {   // draw_sampler_watch: the game functions tabulated whatever their rank
         std::string list;
@@ -12258,8 +12314,18 @@ void OnFinishEffects(reshade::api::effect_runtime* rt, reshade::api::command_lis
     const bool pair = g_tech[fxp::Full][1].handle != 0;
     const auto have = [&](fxp::Size s) { return g_tech[s][0].handle && (g_tech[s][1].handle || !pair); };
     const fxp::Size size = fxp::Available(fxp::SizeFor(uses), have(fxp::Lean), have(fxp::Mask));
+#ifdef D2RVR_NATIVE_OPENXR
+    // Local: Replay renders the right eye's technique of the size in use (it was written when there was only Full: a
+    // smaller size left the right eye without its effects - no sky, no fog).
+    stereoreplay::SetEffects(rt, g_tech[size][1].handle ? g_tech[size][1] : g_tech[fxp::Full][1], g_tech[size][1].handle ? g_tech[size][0] : g_tech[fxp::Full][0]);
+#endif
     // The campfire's night alone: one technique for both eyes (it reads the depth alone).
-    const int next = campfireNight ? 0 : AfrOn() && pair ? g_fxEye ^ 1 : 0;
+#ifdef D2RVR_NATIVE_OPENXR
+    const bool replaying = g_replaySky.load();   // local: Replay draws the right eye's technique itself; the left keeps its own
+#else
+    const bool replaying = false;
+#endif
+    const int next = campfireNight || replaying ? 0 : AfrOn() && pair ? g_fxEye ^ 1 : 0;
     // the next frame's first: the effect never has none on in between
     if (want && !rt->get_technique_state(g_tech[size][next])) rt->set_technique_state(g_tech[size][next], true);
     for (int s = 0; s < fxp::SizeCount; ++s)
@@ -12536,7 +12602,7 @@ void OnReshadePresent(reshade::api::effect_runtime* rt) {
 #ifdef D2RVR_NATIVE_OPENXR
         const auto f=framevr::foveation::TakeStats();
         if(framevr::foveation::Counting()||f.shadedDraws||f.fullDraws)
-            LogF("Frame foveation: %u reduced-shading draws, %u full-quality draws in sample",f.shadedDraws,f.fullDraws);
+            LogF("Frame foveation: %u reduced-shading draws, %u full-quality draws in sample; %u of the reduced only where unseen",f.shadedDraws,f.fullDraws,f.unseenOnly);
         else LogF("Frame foveation: off; draws not counted");
         namespace fv=framevr::foveation;
         uint64_t worldDraws=0;for(const auto n:f.world)worldDraws+=n;
@@ -13557,6 +13623,34 @@ void TryRegister() {
 #ifdef D2RVR_NATIVE_OPENXR
     // (Stereo rendering: Replay is no longer a choice, so the replay is not
     // registered: its resource, list and present hooks ran in every mode.)
+    // Local: [stereo] replay = 1 brings it back (read at start: its hooks go in before the game makes its device).
+    if (IniB(L"stereo", L"replay", false)) {
+        stereoreplay::Register(&Log, g_replaySettings);
+        framevr::SetReplayUnlocked(true);
+        Log("vrcam: replay - unlocked by [stereo] replay = 1: Both eyes draws the right eye from the left pass");
+        // Local (2026-12-17): the render tasks whose lists step a simulation are not run again for the right eye
+        // ([debug] task_gpu found the grass/fluid state they carry from pass to pass). Names split by '|'; none = "".
+        wchar_t skipW[512];
+        GetPrivateProfileStringW(L"stereo", L"replay_skip", L"Clutter + Height + Fluid + Friends", skipW, 512, g_iniPath);
+        std::string skip;
+        for (const wchar_t* c = skipW; *c; ++c) skip += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';
+        taskgpu::EnableListTasks(skip.c_str());
+        wchar_t keepW[512];
+        GetPrivateProfileStringW(L"stereo", L"replay_keep_state",
+                                 L"Clutter + Height + Fluid + Friends|Mid-frame Rendering|Early Post Processing|Late Post Processing",
+                                 keepW, 512, g_iniPath);
+        std::string keep;
+        for (const wchar_t* c = keepW; *c; ++c) keep += *c >= 0x20 && *c < 0x7F ? char(*c) : '?';
+        taskgpu::KeepStateOf(keep.c_str());
+        // The task names come from the hooks on the game's task runner: in now, or once its code is decrypted.
+        if (!rendertasks::Install().empty())
+            std::thread([] {
+                for (int i = 0; i < 1200; ++i) {
+                    Sleep(500);
+                    if (rendertasks::Install().empty()) { Log("vrcam: replay - render task hooks in (replay_skip can name the lists)"); break; }
+                }
+            }).detach();
+    }
     framevr::scenedepth::Register(&Log);
     framevr::lightbounds::Register(&Log);
     framevr::groundstencil::Register(&Log);

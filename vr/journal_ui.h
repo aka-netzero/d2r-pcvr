@@ -22,7 +22,7 @@ bool KeyboardShown();     // a text box on screen, so the VR keyboard (vr_keyboa
                           // picked (the name box), or D2RLoader's multiplayer panel open (KeyboardText)
 bool KeyboardText();      // that keyboard is the multiplayer panel's (digits, . : and a space), not the name's
 uint32_t KeyboardEpoch(); // changes each time a box comes up anew (a closed keyboard comes back)
-void MultiplayerField(int x,int y);
+void MultiplayerField(int x,int y,int altX=-1,int altY=-1);
 int MultiplayerFocus(); // -1 none, -2 older loader
 uint32_t MultiplayerFocusEpoch();
 bool CollectionTabOnBar();   // the prepared layout's sixth (Collection) tab is on the stash bar
@@ -64,5 +64,7 @@ uint64_t UiTexture(uint32_t& width,uint32_t& height,int32_t crop[4]);
 // eye. TakenInterface: this eye pass's copy, as UiTexture's, if it was taken
 // out; 0 if the interface is still in the picture.
 void TakeInterface(bool on);
+// Local: the interface's own layer (or the map's target), by resource handle.
+bool IsInterface(uint64_t resource);
 uint64_t TakenInterface(uint32_t& width,uint32_t& height);
 }

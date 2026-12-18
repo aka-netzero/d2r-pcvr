@@ -6,6 +6,7 @@
 // in a buffer made before the capture (steamvr/draw_sampler_capture.cpp), and around a task's run the
 // thread's own slot written to say which task it is in (steamvr/task_slots.h). No lock, no allocation, no log.
 // The arguments go to the game's function as they came, and its result comes back as it was.
+#include <mutex>
 #include <windows.h>
 #include <atomic>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include "memory.h"
 #include "logging.h"
 #include "../steamvr/draw_sampler_capture.h"
+#include "../steamvr/task_gpu.h"
 
 namespace rendertasks {
 namespace {
@@ -40,7 +42,7 @@ inline Fn Original(Fn& published) noexcept {
     return call;
 }
 
-uintptr_t Run(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
+uintptr_t RunTimed(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
     const Fn call = Original(originalRun);
     if (!tasks::Armed()) return call(job, b, c, d);
     tasks::Open open = tasks::Begin();
@@ -62,6 +64,23 @@ uintptr_t Run(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
     tasks::End(open, What::Task, index, name);
     return result;
 }
+// Local addition ([debug] task_gpu, steamvr/task_gpu.h): which task this thread is in while it runs, for the GPU
+// timestamps on the lists it records. Off: one flag test.
+uintptr_t Run(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
+    if (!taskgpu::Active()) return RunTimed(job, b, c, d);
+    uint64_t pair[2] = {}, name = 0;
+    uint8_t index = 255;
+    if (framevr::ReadMemory(pair, reinterpret_cast<const void*>(job), sizeof pair) && pair[0] < MaxTasks) {
+        index = uint8_t(pair[0]);
+        if (names.load(std::memory_order_relaxed) && pair[1] > 0x10000 &&
+            !framevr::ReadMemory(&name, reinterpret_cast<const void*>(uintptr_t(pair[1] + pair[0] * SlotSize + NameOffset)), sizeof name))
+            name = 0;
+    }
+    taskgpu::TaskEnter(index, name);
+    const uintptr_t result = RunTimed(job, b, c, d);
+    taskgpu::TaskLeave();
+    return result;
+}
 
 uintptr_t Drain(uintptr_t graph, uintptr_t b, uintptr_t c, uintptr_t d) {
     const Fn call = Original(originalDrain);
@@ -78,6 +97,8 @@ std::string said;
 }  // namespace
 
 std::string Install() {
+    static std::mutex installing;   // local: Replay's retry thread and the draw sampler's may both try
+    std::lock_guard installLock(installing);
     std::string why;
     if (!runIn) {
         // All of the fingerprint first (it proves what the hook reads), then the hook over its first instructions.

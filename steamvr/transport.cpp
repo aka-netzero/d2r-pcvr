@@ -24,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <condition_variable>
 #include <vector>
 #include "afr_eye_shared.h"
 #include "d2r_vr_shared.h"
@@ -126,6 +127,7 @@
 #include "vr_settings_pointer.h"
 #include "frame_generation.h"
 #include "late_wait.h"
+#include "foveation_math.h"   // local: [render] unseen_rate (Visible)
 #include "../vr/settings_menu.h"
 #include "journal.h"
 #include "leather_menu.h"
@@ -149,6 +151,8 @@
 #include "../vr/collection_tooltip_provider.h"
 #include "../vr/screenshot.h"
 #include "vr_keyboard.h"
+#include "task_gpu.h"
+#include "split_record.h"
 #include "wrist_chat.h"
 #include "wrist_chat_ui.h"
 #include "../vr/wrist_chat_native.h"
@@ -220,7 +224,119 @@ constexpr float kRadToDeg=57.295779513f;
 #define DECLARE(name) PFN_xr##name p##name=nullptr;
 XR_FUNCTIONS(DECLARE)
 #undef DECLARE
-PFN_xrEnumerateBoundSourcesForAction pEnumerateBoundSourcesForAction=nullptr;   // optional (LogHapticOutputs)
+PFN_xrEnumerateBoundSourcesForAction pEnumerateBoundSourcesForAction=nullptr;
+// --- [render] async_submit (local, 2026-12-18) ----------------------------------------------------------------------
+// xrEndFrame (1.5-2.5 ms a pair: SteamVR copies and composes the layers) on its own thread, so the game's next update
+// runs meanwhile. The calls keep their order: every OpenXR call that touches the frame loop, a swapchain or the
+// session (wrapped below, at load) first waits for a submit still in flight - so the next xrWaitFrame never starts
+// before this xrEndFrame is done. The layers are copied for the thread. Any failure, or a layer it cannot copy,
+// and the frame goes the old way; a failed submit turns it off for the session.
+namespace asyncsubmit {
+std::atomic<bool> wanted{false};
+std::atomic<bool> broken{false};
+std::mutex mx;std::condition_variable cv;
+bool pending=false,quit=false;
+std::thread* worker=nullptr;   // never destroyed: a joinable std::thread destroyed at exit ends the process
+XrSession sess=XR_NULL_HANDLE;XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+std::array<XrCompositionLayerProjection,4> projs{};std::array<std::array<XrCompositionLayerProjectionView,2>,4> views{};
+std::array<XrCompositionLayerQuad,64> quads{};std::array<XrCompositionLayerCylinderKHR,16> cyls{};
+std::array<const XrCompositionLayerBaseHeader*,64> layers{};
+std::atomic<int> lastResult{0};std::atomic<bool> failedSince{false};
+double sumMs=0,mostMs=0;uint32_t frames=0;ULONGLONG reportAt=0;
+PFN_xrEndFrame rEndFrame=nullptr;PFN_xrWaitFrame rWaitFrame=nullptr;PFN_xrBeginFrame rBeginFrame=nullptr;
+PFN_xrAcquireSwapchainImage rAcquire=nullptr;PFN_xrWaitSwapchainImage rWaitImage=nullptr;PFN_xrReleaseSwapchainImage rRelease=nullptr;
+PFN_xrDestroySwapchain rDestroySwapchain=nullptr;PFN_xrEndSession rEndSession=nullptr;PFN_xrDestroySession rDestroySession=nullptr;
+PFN_xrDestroySpace rDestroySpace=nullptr;PFN_xrCreateSwapchain rCreateSwapchain=nullptr;
+void (*say)(const char*)=nullptr;
+void Join() {
+    std::unique_lock lock(mx);
+    if(!pending)return;
+    if(!cv.wait_for(lock,std::chrono::seconds(2),[]{return !pending;})) {
+        if(say)say("Frame async submit: xrEndFrame has run for 2 s on its thread - still waiting for it");
+        cv.wait(lock,[]{return !pending;});
+    }
+}
+void Run() {
+    for(;;) {
+        std::unique_lock lock(mx);
+        cv.wait(lock,[]{return pending||quit;});
+        if(quit&&!pending)return;
+        lock.unlock();
+        const auto t0=std::chrono::steady_clock::now();
+        const XrResult r=rEndFrame(sess,&info);
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+        lastResult.store(int(r));
+        if(XR_FAILED(r)) {
+            failedSince.store(true);broken.store(true);
+            if(say){char line[160];std::snprintf(line,sizeof line,"Frame async submit: xrEndFrame failed (%d) on its thread - submits go the old way from now on",int(r));say(line);}
+        }
+        lock.lock();
+        sumMs+=ms;mostMs=std::max(mostMs,ms);++frames;
+        if(const auto now=GetTickCount64();now>=reportAt) {
+            if(reportAt&&frames&&say){char line[200];std::snprintf(line,sizeof line,"Frame async submit: ten seconds: %u xrEndFrame on its own thread, %.2f ms each (longest %.2f), off the game's thread",frames,sumMs/frames,mostMs);say(line);}
+            sumMs=mostMs=0;frames=0;reportAt=now+10000;
+        }
+        pending=false;
+        lock.unlock();cv.notify_all();
+    }
+}
+// The frame's layers copied for the thread; false: something it does not copy (the frame goes the old way).
+bool Copy(const XrFrameEndInfo& ei) {
+    if(ei.next||ei.layerCount>layers.size())return false;
+    size_t np=0,nq=0,nc=0;
+    for(uint32_t i=0;i<ei.layerCount;++i) {
+        const auto* h=ei.layers[i];
+        if(!h||h->next)return false;
+        switch(h->type) {
+        case XR_TYPE_COMPOSITION_LAYER_PROJECTION: {
+            if(np>=projs.size())return false;
+            const auto& src=*reinterpret_cast<const XrCompositionLayerProjection*>(h);
+            if(src.viewCount>2||!src.views)return false;
+            auto& dst=projs[np];dst=src;
+            for(uint32_t v=0;v<src.viewCount;++v){if(src.views[v].next)return false;views[np][v]=src.views[v];}
+            dst.views=views[np].data();layers[i]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&dst);++np;break;}
+        case XR_TYPE_COMPOSITION_LAYER_QUAD:
+            if(nq>=quads.size())return false;
+            quads[nq]=*reinterpret_cast<const XrCompositionLayerQuad*>(h);layers[i]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[nq]);++nq;break;
+        case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+            if(nc>=cyls.size())return false;
+            cyls[nc]=*reinterpret_cast<const XrCompositionLayerCylinderKHR*>(h);layers[i]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cyls[nc]);++nc;break;
+        default:return false;
+        }
+    }
+    info=ei;info.layers=ei.layerCount?layers.data():nullptr;
+    return true;
+}
+// True: sent to the thread (XR_SUCCESS stands for it until it reports). False: the caller ends the frame itself.
+bool Post(XrSession s,const XrFrameEndInfo& ei) {
+    if(!wanted.load()||broken.load()||!rEndFrame)return false;
+    Join();
+    std::lock_guard lock(mx);
+    if(!Copy(ei))return false;
+    if(!worker){quit=false;worker=new std::thread(Run);}
+    sess=s;pending=true;
+    cv.notify_all();
+    return true;
+}
+void Stop() {
+    Join();
+    {std::lock_guard lock(mx);quit=true;}
+    cv.notify_all();
+    if(worker){worker->join();delete worker;worker=nullptr;}
+}
+XRAPI_ATTR XrResult XRAPI_CALL WaitFrame(XrSession s,const XrFrameWaitInfo* i,XrFrameState* f){Join();return rWaitFrame(s,i,f);}
+XRAPI_ATTR XrResult XRAPI_CALL BeginFrame(XrSession s,const XrFrameBeginInfo* i){Join();return rBeginFrame(s,i);}
+XRAPI_ATTR XrResult XRAPI_CALL EndFrame(XrSession s,const XrFrameEndInfo* i){Join();return rEndFrame(s,i);}
+XRAPI_ATTR XrResult XRAPI_CALL Acquire(XrSwapchain c,const XrSwapchainImageAcquireInfo* i,uint32_t* x){Join();return rAcquire(c,i,x);}
+XRAPI_ATTR XrResult XRAPI_CALL WaitImage(XrSwapchain c,const XrSwapchainImageWaitInfo* i){Join();return rWaitImage(c,i);}
+XRAPI_ATTR XrResult XRAPI_CALL Release(XrSwapchain c,const XrSwapchainImageReleaseInfo* i){Join();return rRelease(c,i);}
+XRAPI_ATTR XrResult XRAPI_CALL DestroySwapchain(XrSwapchain c){Join();return rDestroySwapchain(c);}
+XRAPI_ATTR XrResult XRAPI_CALL CreateSwapchain(XrSession s,const XrSwapchainCreateInfo* i,XrSwapchain* c){Join();return rCreateSwapchain(s,i,c);}
+XRAPI_ATTR XrResult XRAPI_CALL EndSession(XrSession s){Join();return rEndSession(s);}
+XRAPI_ATTR XrResult XRAPI_CALL DestroySession(XrSession s){Stop();return rDestroySession(s);}
+XRAPI_ATTR XrResult XRAPI_CALL DestroySpace(XrSpace sp){Join();return rDestroySpace(sp);}
+}  // namespace asyncsubmit
+   // optional (LogHapticOutputs)
 PFN_xrGetInstanceProcAddr getProc=nullptr;
 HMODULE loader=nullptr;
 bool wineOpenXR=false;
@@ -274,9 +390,11 @@ std::atomic<bool> slowFrameLog{false};   // [debug] log_slow_frames: ConfigureSl
 constexpr double SlowFrameMs=50;         // over four 90 Hz frames: a freeze the player feels
 // [render] frame_generation_late_wait (late_wait.h): the frame's xrWaitFrame after the first eye's draw.
 std::atomic<bool> lateWaitWanted{false};
+std::atomic<bool> lateWaitAlways{false};   // local: [render] late_wait - without frame generation too
 // [render] frame_generation_bridge_log: OFXR Bridge's own flight log, from its next start.
 std::atomic<bool> frameGenBridgeLog{false};
 std::atomic<bool> symmetricProjection{true};
+std::atomic<float> unseenMargin{.04f};   // local: [render] unseen_margin, tangent units kept at full rate past the runtime's FOV
 std::atomic<bool> turnsFromDrawnEye{true};
 std::atomic<int> turnsKeepOwn{3};   // ConfigureTurnsKeepOwn: 0 off, 1 near things only, 2 everywhere, 3 the game's effects, 4 near things and effects
 std::atomic<float> turnsKeepGap{48},turnsKeepReach{96};   // ConfigureTurnsKeepNear: a 4096-wide eye's pixels
@@ -1223,6 +1341,8 @@ XrTime frameDisplayTime=0;
 double lastEndAtMs=0,lateWaitToldAt=0;
 uint32_t lateWaitSwitches=0;
 std::array<XrView,2> views{{{XR_TYPE_VIEW},{XR_TYPE_VIEW}}};
+std::array<XrFovf,2> recommendedFov{};   // local: the runtime's own FOVs, before symmetric_projection widens them ([render] unseen_rate)
+bool recommendedKnown=false;
 XrPosef head{};
 math::Vec origin{};
 bool haveOrigin=false;
@@ -2147,6 +2267,17 @@ bool LoadFunctions() {
 #define LOAD(name) if(!Check(getProc(instance,"xr" #name,reinterpret_cast<PFN_xrVoidFunction*>(&p##name)),"load " #name)) return false;
     XR_FUNCTIONS(LOAD)
 #undef LOAD
+    {   // [render] async_submit: the calls that must not overlap a submit in flight wait for it (asyncsubmit above)
+        namespace a=asyncsubmit;   // (alias)
+        a::say=nullptr;
+        a::rEndFrame=pEndFrame;pEndFrame=&a::EndFrame;a::rWaitFrame=pWaitFrame;pWaitFrame=&a::WaitFrame;
+        a::rBeginFrame=pBeginFrame;pBeginFrame=&a::BeginFrame;a::rAcquire=pAcquireSwapchainImage;pAcquireSwapchainImage=&a::Acquire;
+        a::rWaitImage=pWaitSwapchainImage;pWaitSwapchainImage=&a::WaitImage;a::rRelease=pReleaseSwapchainImage;pReleaseSwapchainImage=&a::Release;
+        a::rDestroySwapchain=pDestroySwapchain;pDestroySwapchain=&a::DestroySwapchain;a::rCreateSwapchain=pCreateSwapchain;pCreateSwapchain=&a::CreateSwapchain;
+        a::rEndSession=pEndSession;pEndSession=&a::EndSession;a::rDestroySession=pDestroySession;pDestroySession=&a::DestroySession;
+        a::rDestroySpace=pDestroySpace;pDestroySpace=&a::DestroySpace;
+        a::say=+[](const char* line){Say(line);};
+    }
     // Only the log's haptic binding report uses it (LogHapticOutputs): a runtime without it still starts.
     if(XR_FAILED(getProc(instance,"xrEnumerateBoundSourcesForAction",reinterpret_cast<PFN_xrVoidFunction*>(&pEnumerateBoundSourcesForAction))))
         pEnumerateBoundSourcesForAction=nullptr;
@@ -2478,6 +2609,7 @@ bool FlushShared() {
        !WaitGpuValue(sharedFence)||FAILED(sharedAllocator->Reset())||FAILED(sharedCommands->Reset(sharedAllocator.Get(),nullptr))) {
         pReleaseSwapchainImage(sharedChain,&ri);sharedSeen={};return false;
     }
+    const uint32_t modSlot=taskgpu::ModBegin(sharedCommands.Get(),3,0);
     auto* image=sharedImages[index].texture;
     for(const auto& upload:atlasUploads)
         if(upload.queued)RecordCopies(sharedCommands.Get(),sharedMaster.Get(),upload.staging.upload.Get(),upload.copies.data(),upload.count);
@@ -2504,8 +2636,9 @@ bool FlushShared() {
     }
     for(auto& x:b)std::swap(x.Transition.StateBefore,x.Transition.StateAfter);
     sharedCommands->ResourceBarrier(2,b);
+    taskgpu::ModEnd(sharedCommands.Get(),modSlot);
     bool ok=Closed(sharedCommands.Get(),"close shared atlas copy list");
-    if(ok){ID3D12CommandList* lists[]={sharedCommands.Get()};queue->ExecuteCommandLists(1,lists);ok=SUCCEEDED(queue->Signal(fence.Get(),++fenceValue));}
+    if(ok){ID3D12CommandList* lists[]={sharedCommands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);ok=SUCCEEDED(queue->Signal(fence.Get(),++fenceValue));}
     if(ok) {
         sharedFence=fenceValue;sharedLag.Done(index);
         for(auto& upload:atlasUploads)if(upload.queued){upload.queued=false;upload.fence=fenceValue;}
@@ -4029,7 +4162,7 @@ void MenuPointer(const menus::Pad& controls) {
     const bool parkJump=park.jump;
     static bool pointerParkTold=false;
     if(parkPointer&&!pointerParkTold){pointerParkTold=true;Say("Frame panels: multiplayer panel - the game's pointer stays where the laser last clicked (passing over a button would take a box's focus)");}
-    int fieldX=-1,fieldY=-1;
+    int fieldX=-1,fieldY=-1,fieldWinX=-1,fieldWinY=-1;
     if(active&&pointerHit&&!onButton&&!dropOwns&&!handClicking) {
         RECT client{};
         if(GetClientRect(gameWindow,&client)) {
@@ -4037,6 +4170,7 @@ void MenuPointer(const menus::Pad& controls) {
             if(!spatialMode&&cinemaMode)cinema::ToFrame(hit.u,hit.v,flat.band,width,height,native.x,native.y);   // the band's point in the frame
             if(spatialMode&&!journal::Pixel({uiCrop[0],uiCrop[1],uiCrop[2],uiCrop[3]},hit.u,hit.v,uiWidth,uiHeight,native))pointerHit=false;
             fieldX=int(native.x*int(spatialMode?uiWidth:width));fieldY=int(native.y*int(spatialMode?uiHeight:height));
+            fieldWinX=int(native.x*client.right);fieldWinY=int(native.y*client.bottom);   // local fix: the same click in window pixels
             POINT pixel{LONG(native.x*(client.right-1)),LONG(native.y*(client.bottom-1))};
             if(pointerHit&&ClientToScreen(gameWindow,&pixel))
                 pointerHit=!park.move||SetCursorPos(pixel.x,pixel.y)!=FALSE;   // parked: the dot shows, the game's pointer stays
@@ -4201,7 +4335,7 @@ void MenuPointer(const menus::Pad& controls) {
         if(edges.press[i]) {
             INPUT down{};down.type=INPUT_MOUSE;down.mi.dwFlags=i?MOUSEEVENTF_RIGHTDOWN:MOUSEEVENTF_LEFTDOWN;
             held=SendInput(1,&down,sizeof down)==1;
-            if(held&&!i&&keyboardDigits&&fieldX>=0)gamestate::MultiplayerField(fieldX,fieldY);
+            if(held&&!i&&keyboardDigits&&fieldX>=0)gamestate::MultiplayerField(fieldX,fieldY,fieldWinX,fieldWinY);
             if(!held)panelMouse.down[i]=false;
         }
     }
@@ -8599,7 +8733,7 @@ void ReplayRight() {
 // frame open, so the two orders only ever change between frames.
 latewait::Plan LateWaitPlan(bool pair,double now) {
     latewait::Ask ask;ask.wanted=lateWaitWanted.load();ask.pair=pair&&!turnFrame&&!replayPair&&StereoRendering()==0;
-    ask.steamVr=runtimeSteamVr.load();ask.nowMs=now;
+    ask.steamVr=runtimeSteamVr.load();ask.always=lateWaitAlways.load();ask.nowMs=now;
     if(ask.wanted){std::lock_guard lock(frameGenMutex);ask.generating=frameGenRead&&frameGenReadout.state==framegen::State::Active;}
     const auto plan=lateWait.Decide(ask);
     if(plan.Late()!=lateWaitOn) {
@@ -8622,7 +8756,7 @@ bool SettleFrame() {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};XrFrameState waited{XR_TYPE_FRAME_STATE};
     const double waitStart=Milliseconds();
     timing.sinceEndMs=lastEndAtMs>0?waitStart-lastEndAtMs:0;
-    const auto result=pWaitFrame(session,&wi,&waited);timing.waitFrameMs=Milliseconds()-waitStart;
+    taskgpu::FrameMark(4);const auto result=pWaitFrame(session,&wi,&waited);timing.waitFrameMs=Milliseconds()-waitStart;taskgpu::FrameMark(5);
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if(!Check(result,"wait frame")||!Check(pBeginFrame(session,&bi),"begin frame")) {
         lateWait.Failed();lastTiming=timing;frame=false;return false;
@@ -8649,7 +8783,7 @@ bool Begin(bool pair=false) {
     } else {
         XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};frameState={XR_TYPE_FRAME_STATE};
         timing.sinceEndMs=lastEndAtMs>0?waitStart-lastEndAtMs:0;
-        const auto waited=pWaitFrame(session,&wi,&frameState);timing.waitFrameMs=Milliseconds()-waitStart;
+        taskgpu::FrameMark(4);const auto waited=pWaitFrame(session,&wi,&frameState);timing.waitFrameMs=Milliseconds()-waitStart;taskgpu::FrameMark(5);
         if(!Check(waited,"wait frame")){lateWait.Failed();return false;}
         timing.displayPeriodMs=double(frameState.predictedDisplayPeriod)*1e-6;
         XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
@@ -8736,6 +8870,7 @@ bool Begin(bool pair=false) {
         // all describe the same frustum, including a live settings change.
         // LocateViews refreshes the original runtime FOVs on every frame.
         const bool centered=symmetricProjection.load();
+        recommendedFov={views[0].fov,views[1].fov};recommendedKnown=true;
         if(centered) {
             const auto& l=views[0].fov;const auto& r=views[1].fov;
             const auto f=math::EnclosingSymmetricFov(
@@ -9420,6 +9555,7 @@ bool Copy(ID3D12Resource* src,Eye& e,reshade::api::command_queue* rq) {
     if(gpu)reinterpret_cast<ID3D12GraphicsCommandList*>(rq->get_immediate_command_list()->get_native())->EndQuery(gpuProfile.heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,eye*5+2);
     rq->flush_immediate_command_list(); // finish all ReShade writes before using the native queue.
     if(!Hr(e.allocator->Reset(),"reset allocator")||!Hr(e.commands->Reset(e.allocator.Get(),nullptr),"reset copy list"))return false;
+    const uint32_t modSlot=taskgpu::ModBegin(e.commands.Get(),0,int(eye));   // local: [debug] task_gpu's timeline
     ID3D12Resource* dest=e.images[e.index].texture;
     D3D12_RESOURCE_BARRIER barriers[2]{};
     for(auto& b:barriers){b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;}
@@ -9499,8 +9635,9 @@ bool Copy(ID3D12Resource* src,Eye& e,reshade::api::command_queue* rq) {
         e.commands->ResolveQueryData(gpuProfile.heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,eye*5,5,gpuProfile.readback.Get(),eye*5*sizeof(uint64_t));
         gpuProfile.resolved|=1u<<eye;
     }
+    taskgpu::ModEnd(e.commands.Get(),modSlot);
     if(!Hr(e.commands->Close(),"close copy list"))return false;
-    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);
+    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);
     if(!Hr(queue->Signal(fence.Get(),++fenceValue),"signal copy fence"))return false;
     e.copyFence=fenceValue;
     timing.copySubmitMs[eye]+=Milliseconds()-copyStart;
@@ -9561,6 +9698,7 @@ bool CopyMap(reshade::api::command_queue* rq) {
     if(!Acquire(e)||!WaitGpuValue(e.copyFence))return false;
     rq->flush_immediate_command_list();
     if(FAILED(e.allocator->Reset())||FAILED(e.commands->Reset(e.allocator.Get(),nullptr)))return false;
+    const uint32_t modSlot=taskgpu::ModBegin(e.commands.Get(),2,0);
     // The heading arrow over the hero (while the compass knows the heading),
     // the map turning with you (top-down only), and top-down itself.
     const uint32_t flags=(compassFrame?1u:0u)|(compassFrame&&MapTurnOn()&&MapTopDownOn()?4u:0u)|(MapTopDownOn()?8u:0u);
@@ -9605,8 +9743,9 @@ bool CopyMap(reshade::api::command_queue* rq) {
                        own?mapCopyTop:0,back,frame,floatmap::Grounded()?mapGroundTop:0,groundBearing,fullMap?fullmap::Span(w,h,false,topDown,mapZoom.Zoom(),drawnZoom):0.f)) {
         e.commands->Close();return false;
     }
+    taskgpu::ModEnd(e.commands.Get(),modSlot);
     if(!Closed(e.commands.Get(),"close map copy list"))return false;
-    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);
+    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);
     if(FAILED(queue->Signal(fence.Get(),++fenceValue)))return false;
     e.copyFence=fenceValue;e.copied=true;mapCopyOwn=own;return true;
 }
@@ -10315,6 +10454,7 @@ bool CopyUi(reshade::api::command_queue* rq) {
     if(!Acquire(e)||!WaitGpuValue(e.copyFence))return false;
     rq->flush_immediate_command_list();
     if(FAILED(e.allocator->Reset())||FAILED(e.commands->Reset(e.allocator.Get(),nullptr)))return false;
+    const uint32_t modSlot=taskgpu::ModBegin(e.commands.Get(),1,0);
     ID3D12Resource* dest=e.images[e.index].texture;
     // On the leather the game's translucent backdrop under the menu is taken out, so the hide
     // shows round the menu's art ([interactions] leather_backdrop=1 keeps it). The stash wants
@@ -10387,8 +10527,9 @@ bool CopyUi(reshade::api::command_queue* rq) {
         }
     }
     }   // not frozen
+    taskgpu::ModEnd(e.commands.Get(),modSlot);
     if(!Closed(e.commands.Get(),"close UI copy list"))return false;
-    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);
+    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);
     if(FAILED(queue->Signal(fence.Get(),++fenceValue)))return false;
     if(stashReadRecorded>=0){auto& r=stashReads[size_t(stashReadRecorded)];r.fence=fenceValue;r.pending=true;stashReadRecorded=-1;}
     e.copyFence=fenceValue;e.copied=true;std::copy_n(crop,4,uiCrop);if(chat)chatNativeCaptured=true;return true;
@@ -10636,6 +10777,7 @@ void Register(LogFn log,PanelFn panel,PanelFn world,PanelFn toggle) {
     reshade::register_event<reshade::addon_event::create_pipeline>(&PipelineCreating);
     reshade::register_event<reshade::addon_event::init_pipeline>(&PipelineCreated);
     foveation::Register(log);
+    taskgpu::Register(log);splitrec::Register();   // local: [debug] task_gpu
     effectslayer::Register(log);
     resolution::Register(log);
     registered=true;Say("Frame OpenXR: registered D3D12 capture; awaiting game Present");
@@ -10691,8 +10833,14 @@ void ConfigureSlowFrameLog(bool on) {
                                            :"Frame diagnostics: slow frames no longer logged");
 }
 void ConfigureSymmetricProjection(bool on) {symmetricProjection.store(on);}
+void ConfigureUnseen(bool on,float margin) {
+    unseenMargin.store(std::isfinite(margin)?std::clamp(margin,0.f,.5f):.04f);
+    foveation::ConfigureUnseen(on);
+}
 void QueuePlayerNotice(const char* text){std::lock_guard lock(pendingNoticeMutex);pendingNotice=text?text:"";}
 std::atomic<bool> steadyPlaces{true};
+std::atomic<bool> asyncSubmitWanted{false};
+void ConfigureAsyncSubmit(bool on){asyncSubmitWanted.store(on);}
 void ConfigureSteadyPlaces(bool on) {
     if(steadyPlaces.exchange(on)!=on)Say(on?"Frame layers: steady places on ([render] steady_places=1)"
                                            :"Frame layers: steady places off ([render] steady_places=0) - the layers are placed as before (SteamVR may flash as panels come and go)");
@@ -10700,6 +10848,10 @@ void ConfigureSteadyPlaces(bool on) {
 void ConfigureFrameGenerationLateWait(bool on) {
     if(lateWaitWanted.exchange(on)!=on)Say(on?"Frame generation: late wait wanted ([render] frame_generation_late_wait=1); used while OFXR Bridge makes frames on SteamVR"
                                              :"Frame generation: late wait not wanted ([render] frame_generation_late_wait=0)");
+}
+void ConfigureLateWait(bool on) {
+    if(lateWaitAlways.exchange(on)!=on)Say(on?"Frame late wait: wanted without frame generation too ([render] late_wait=1) - on SteamVR, a pair's xrWaitFrame after its first eye's draw"
+                                             :"Frame late wait: only with frame generation ([render] late_wait=0)");
 }
 void ConfigureFrameGenerationBridgeLog(bool on) {
     if(frameGenBridgeLog.exchange(on)!=on&&on)Say("Frame generation: OFXR Bridge's flight log wanted ([render] frame_generation_bridge_log=1), from its next start");
@@ -10790,6 +10942,12 @@ void BeginEye(int eye) {
     StartGpuEye(eye&1);
     const auto& f=views[eye&1].fov;
     const float l=std::tan(f.angleLeft),r=std::tan(f.angleRight),d=std::tan(f.angleDown),u=std::tan(f.angleUp);
+    {   // [render] unseen_rate: what of this eye's picture the headset shows (all of it unless the frustum was widened)
+        const auto& g=recommendedFov[eye&1];
+        const Visible v=recommendedKnown&&symmetricProjection.load()?
+            VisibleOf(l,r,d,u,std::tan(g.angleLeft),std::tan(g.angleRight),std::tan(g.angleDown),std::tan(g.angleUp),unseenMargin.load()):Visible{};
+        foveation::SetVisible(eye&1,v.x0,v.y0,v.x1,v.y1);
+    }
     if(eyeTracking.load()) {
         if(gazeValid)foveation::BeginEye(eye&1,gazeCenters[eye&1].x,gazeCenters[eye&1].y,true);
         else foveation::EndWorld();
@@ -10832,7 +10990,9 @@ bool TakeWorldRecenter() {
     std::lock_guard lock(mutex);const bool take=worldRecenter;worldRecenter=false;return take;
 }
 void RequestStereoCapture(){captureRequested.store(true);}
-int StereoRendering() {return std::clamp(int(std::lround(vrsettings::Read().values[settings::StereoRendering])),0,1);}
+std::atomic<bool> replayUnlocked{false};
+void SetReplayUnlocked(bool on) {replayUnlocked.store(on);}
+int StereoRendering() {const int v=std::clamp(int(std::lround(vrsettings::Read().values[settings::StereoRendering])),0,1);return v==0&&replayUnlocked.load()?2:v;}
 bool GpuWaitDeferred() {return deferredWait.load();}
 bool ReplayReady() {
     std::lock_guard lock(mutex);
@@ -11714,7 +11874,11 @@ void EndPair() {
         }
     }
     ei.layerCount=count;ei.layers=count?layers.data():nullptr;
-    const double start=Milliseconds();const auto submitted=pEndFrame(session,&ei);Check(submitted,"end frame");
+    const double start=Milliseconds();
+    // [render] async_submit: on its own thread when it can be (frame generation's bridge: never - late_wait.h).
+    if(asyncsubmit::failedSince.exchange(false))placesKeptCount=0;   // the last one failed there: SteamVR kept none of its places
+    asyncsubmit::wanted.store(asyncSubmitWanted.load()&&frameGenWanted.load()<100);
+    taskgpu::FrameMark(6);const auto submitted=asyncsubmit::Post(session,ei)?XR_SUCCESS:pEndFrame(session,&ei);Check(submitted,"end frame");
     lastEndAtMs=Milliseconds();
     if(XR_SUCCEEDED(submitted)) {
         static uint32_t remade=0,most=0,standInsMost=0;static ULONGLONG reportAt=0;

@@ -872,6 +872,9 @@ void NativeGameplay(bool active){g_nativeGameplay.store(active);}
 void EndNativeEye(){g_nativeGameplay=false;}
 bool NativeToolbarHidden(){return g_nativeSession.load();}
 void TakeInterface(bool on){g_takeOut.store(on);}
+// Local (2026-12-18): the interface's layer or our map target - copied out to panels, so never shaded coarsely
+// where the eye does not see (foveation, [render] unseen_rate).
+bool IsInterface(uint64_t resource){return resource&&(resource==g_layer.load(std::memory_order_relaxed)||resource==g_mapTex.handle);}
 uint64_t TakenInterface(uint32_t& width,uint32_t& height) {
     std::lock_guard lock(g_lock);
     if(!g_taken.load()||!g_lab.on||!g_lab.tex.handle)return 0;

@@ -67,6 +67,8 @@ add_library(d2rl-pcvr SHARED ${ROOT}/vr/vrcam.cpp ${ROOT}/vr/dlss_mv.cpp ${ROOT}
 # RC compilers do not reliably report included headers to Ninja. A version
 # bump must rebuild Windows VERSIONINFO even in an existing developer tree.
 set_property(SOURCE ${ROOT}/vr/vrcam.rc APPEND PROPERTY OBJECT_DEPENDS ${ROOT}/vr/pcvr_identity.h)
+include(${ROOT}/deps/D2RLoader-PluginSDK/cmake/D2RLPluginEmbedConfig.cmake)
+d2rlplugin_embed_config(TARGET d2rl-pcvr FILE ${ROOT}/vr/pcvr_netmatch.toml)   # local: match host and client by settings, not by the DLL bytes
 # Native enemy/object room availability and ongoing unit delivery.
 target_sources(d2rl-pcvr PRIVATE ${ROOT}/vr/room_subscription.cpp)
 add_executable(room-subscription-test room_subscription_test.cpp)
@@ -185,6 +187,7 @@ add_executable(frame-generation-test frame_generation_test.cpp)
 add_executable(layer-slots-test layer_slots_test.cpp)
 add_executable(setup-generation-test setup_generation_test.cpp)
 add_executable(late-wait-test late_wait_test.cpp)
+add_executable(unseen-test unseen_test.cpp)
 target_include_directories(d2rl-pcvr PRIVATE ${ROOT}/shared ${ROOT}/external/flatvr ${ROOT}/external/bodywalk ${ROOT}/external/reshade/include ${CMAKE_CURRENT_SOURCE_DIR} ${OPENXR_SDK}/include)
 target_link_libraries(d2rl-pcvr PRIVATE d2rcam minhook user32 gdi32 framevr-runtime)
 # VR Settings drawing layer: Direct2D + DirectWrite with the embedded menu fonts.
@@ -222,7 +225,7 @@ target_include_directories(haptic-pulse-test PRIVATE ${OPENXR_SDK}/include)
 target_link_libraries(haptic-pulse-test PRIVATE framevr-runtime)
 add_executable(thread-stats-test thread_stats_test.cpp)
 # [debug] draw_sampler: where the draw thread's time goes in an eye pass (draw_sampler.h the tables, draw_sampler_capture.cpp the sampling)
-target_sources(d2rl-pcvr PRIVATE draw_sampler_capture.cpp ${ROOT}/vr/render_task_hooks.cpp)   # render_task_hooks: the game's render tasks and drain, timed during a capture
+target_sources(d2rl-pcvr PRIVATE draw_sampler_capture.cpp task_gpu.cpp ${ROOT}/steamvr/split_record.cpp ${ROOT}/vr/render_task_hooks.cpp)   # render_task_hooks: the game's render tasks and drain, timed during a capture
 target_sources(d2rl-pcvr PRIVATE ${ROOT}/vr/game_patches.cpp)   # [game_patches]: small changes to the game's render code, each with a switch
 add_executable(cull-volume-test cull_volume_test.cpp)   # [game_patches] cull_once: one cull volume for both eyes, and the second eye proven inside it
 add_executable(game-patch-plan-test game_patch_plan_test.cpp)   # fingerprints with bytes left out; the bytes a patch writes for given addresses
@@ -652,7 +655,7 @@ foreach(test_target IN ITEMS death-camera-test client-combat-test native-client-
     portal-billboard-test shrine-trace-test shrine-placement-test overlay-view-test bone-armor-height-test composition-layers-test projectile-rules-test environment-cutaway-test roof-materials-test game-ceiling-test stereo-prop-physics-test dropped-bottles-test props-test prop-heft-test prop-rest-cost-test limb-rig-test aged-cache-test ecs-storage-test look-at-test limb-physics-test limb-worker-test leather-menu-test stash-buttons-test stats-button-test menu-alerts-test stats-scroll-test menu-drop-test arcane-decay-test respec-button-test vr-keyboard-test
     combat-rules-test strike-skills-test zeal-light-test skill-usage-test shield-guard-test guard-strain-test heartbeat-test haptic-impact-test haptic-heartbeat-test run-speed-test room-scale-test room-steps-test walk-direction-test whirl-steer-test whirl-on-test whirl-turn-test logging-test log-rotation-test melee-contact-test bow-bash-test weapon-heft-test hit-reactions-test held-collision-test held-world-test weapon-reach-test flail-chain-test melee-weapon-test breakables-test offline-difficulty-test enemy-sight-test attack-speed-test world-coordinates-test bow-flight-test bow-laser-test spell-cast-test spell-aim-assist-test tactical-chord-test glyph-recognizer-test glyph-trail-test glyph-cast-test spell-motion-test motions-amazon-test motions-barbarian-test motions-necromancer-test motions-warlock-test motions-assassin-test motions-paladin-test motions-druid-test bone-graft-test
     interaction-test dev-scenarios-test native-belt-test wrist-hud-test map-zoom-test map-sigs-test floating-map-test grab-hint-test navigation-info-test area-banner-test companions-test summon-commander-test active-effects-test skill-cooldowns-test dropped-item-labels-test stick-gestures-test show-items-command-test native-hud-test render-resolution-test render-pointer-test scene-depth-test game-device-only-test ground-stencil-test controller-bindings-test journal-test native-panels-test npc-menu-clearance-test talk-stop-test sheet-walk-test room-stitch-test ceiling-top-test loot-beams-test
-    vr-settings-test vr-settings-layout-test vr-settings-pointer-test vr-settings-store-test controller-labels-test math-test deferred-draw-test monster-bars-test loot-aim-test telegraph-test grip-aim-test aim-reach-test aim-rules-test teleport-arc-test target-cone-test gaze-test window-focus-test callback-ticket-test local-player-test shield-block-test trigger-melee-test companion-ai-test torch-light-test light-radius-test world-sound-test frame-generation-test layer-slots-test setup-generation-test late-wait-test turn-capture-test panel-atlas-test identify-cursor-test atlas-dirty-test far-objects-test drawdist-runtime-test render-distance-status-test collection-model-test collection-panel-test collection-view-test collection-pointer-test collection-ui-image-test collection-tooltip-test)
+    vr-settings-test vr-settings-layout-test vr-settings-pointer-test vr-settings-store-test controller-labels-test math-test deferred-draw-test monster-bars-test loot-aim-test telegraph-test grip-aim-test aim-reach-test aim-rules-test teleport-arc-test target-cone-test gaze-test window-focus-test callback-ticket-test local-player-test shield-block-test trigger-melee-test companion-ai-test torch-light-test light-radius-test world-sound-test frame-generation-test layer-slots-test setup-generation-test late-wait-test unseen-test turn-capture-test panel-atlas-test identify-cursor-test atlas-dirty-test far-objects-test drawdist-runtime-test render-distance-status-test collection-model-test collection-panel-test collection-view-test collection-pointer-test collection-ui-image-test collection-tooltip-test)
   # These fixtures use assert for their checks, including in Release builds.
   if(MSVC)
     target_compile_options(${test_target} PRIVATE /UNDEBUG)
@@ -845,3 +848,8 @@ endif()
 if(CMAKE_HOST_WIN32)
   add_test(NAME recorded-sound-matcher-test COMMAND "${CMAKE_CURRENT_BINARY_DIR}/voice/voice-recognition.exe" --sound-test)
 endif()
+# local (2026-12-18): split_record on a real D3D12 device - the same picture recorded the old way and split
+add_executable(split-record-test split_record_test.cpp split_record.cpp)
+target_include_directories(split-record-test PRIVATE ${ROOT}/external/reshade/include)
+target_link_libraries(split-record-test PRIVATE minhook d3d12 dxgi d3dcompiler)
+add_test(NAME split-record-test COMMAND split-record-test)

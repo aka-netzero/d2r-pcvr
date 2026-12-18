@@ -315,6 +315,9 @@ static void Tables() {
     assert(Find(r.inclusive, "D2R.exe+0x1000")->total() == 3 && Find(r.inclusive, "D2R.exe+0x1000")->n[0] == 3);
     assert(Find(r.inclusive, "D2R.exe+0x2000")->total() == 3 && Find(r.inclusive, "D2R.exe+0x1100")->total() == 3 && Find(r.inclusive, "D2R.exe+0x1100")->n[1] == 3);
     assert(Find(r.inclusive, "D2R.exe+0x1200~")->total() == 1);
+    // 4c. calls between game functions: C called A, C called B; A inside its own other piece is no call
+    assert(r.calls.size() == 2);
+    assert(Find(r.calls, "D2R.exe+0x2000 > D2R.exe+0x1000")->n[0] == 1 && Find(r.calls, "D2R.exe+0x2000 > D2R.exe+0x1100")->n[1] == 1);
     // 5. who makes the graphics calls
     assert(r.graphics[0] == 0 && r.graphics[1] == 2 && r.callers.size() == 1 && r.callers[0].label == "D2R.exe+0x1100" && r.callers[0].total() == 2);
 

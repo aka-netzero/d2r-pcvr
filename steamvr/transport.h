@@ -19,12 +19,16 @@ void ConfigureDeferredWait(bool enabled);
 // frame of SlowFrameMs or more, with where its time went; at most a line a second, the rest counted into it.
 void ConfigureSlowFrameLog(bool enabled);
 void ConfigureSymmetricProjection(bool enabled);
+// Local (2026-12-18): [render] unseen_rate (off unless set) and unseen_margin (tangent units, 0.04): the part of each
+// eye's widened picture the headset never shows, at the coarsest shading rate in every eye-sized pass (foveation.h).
+void ConfigureUnseen(bool on,float margin);
 // Any thread: the mod's own words on the notice card at the next headset frame (TellPlayer), e.g. a game folder set up
 // by an older Setup (setup_generation.h).
 void QueuePlayerNotice(const char* text);
 // [render] steady_places (default on): the frame's layers on fixed places that keep their size (layer_slots.h,
 // against the Steam Frame flash on SteamVR 2.19). Off: placed as before (composition::StablePlaces).
 void ConfigureSteadyPlaces(bool enabled);
+void ConfigureAsyncSubmit(bool on);   // local: [render] async_submit - xrEndFrame on its own thread
 // [render] frame_generation (0 Off, 1 FidelityFX, 2 NVIDIA), frame_generation_preset
 // and frame_generation_scale: OFXR Bridge (frame_generation.h). On or off at
 // the next OpenXR start; the backend and NVIDIA's options reach a loaded layer
@@ -33,6 +37,9 @@ void ConfigureFrameGeneration(float mode,float preset,float scale);
 // [render] frame_generation_late_wait (late_wait.h): while OFXR Bridge makes frames on SteamVR, a pair's
 // xrWaitFrame and xrBeginFrame come after its first eye's draw. Off unless set.
 void ConfigureFrameGenerationLateWait(bool enabled);
+// Local: [render] late_wait (off unless set): the same late order on SteamVR without frame generation (late_wait.h
+// Ask::always) - the first eye drawn while SteamVR's wait would hold the game for the GPU.
+void ConfigureLateWait(bool enabled);
 // [render] frame_generation_bridge_log (off unless set): OFXR Bridge's own flight log (0.4.0 and later), beside the layer,
 // from its next start (framegen::ProfileSettings).
 void ConfigureFrameGenerationBridgeLog(bool enabled);
@@ -336,6 +343,8 @@ void BeginEye(int eye);
 // drawn turned and moved with the scene's depth; the default). Replay (2) is
 // no longer a choice (vr_settings.h).
 int StereoRendering();
+// Local ([stereo] replay = 1, read at start): Both eyes (0) becomes Replay (2). The replay registers only then.
+void SetReplayUnlocked(bool on);
 // [render] defer_gpu_wait: frames end without waiting for the GPU.
 bool GpuWaitDeferred();
 // The game window's swap chain as ReShade itself calls it (the IDXGISwapChain3 below ReShade's own), while
