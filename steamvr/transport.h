@@ -25,6 +25,7 @@ void QueuePlayerNotice(const char* text);
 // [render] steady_places (default on): the frame's layers on fixed places that keep their size (layer_slots.h,
 // against the Steam Frame flash on SteamVR 2.19). Off: placed as before (composition::StablePlaces).
 void ConfigureSteadyPlaces(bool enabled);
+void ConfigureAsyncSubmit(bool on);   // local: [render] async_submit - xrEndFrame on its own thread
 // [render] frame_generation (0 Off, 1 FidelityFX, 2 NVIDIA), frame_generation_preset
 // and frame_generation_scale: OFXR Bridge (frame_generation.h). On or off at
 // the next OpenXR start; the backend and NVIDIA's options reach a loaded layer
