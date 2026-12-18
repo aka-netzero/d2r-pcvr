@@ -2609,6 +2609,7 @@ bool FlushShared() {
        !WaitGpuValue(sharedFence)||FAILED(sharedAllocator->Reset())||FAILED(sharedCommands->Reset(sharedAllocator.Get(),nullptr))) {
         pReleaseSwapchainImage(sharedChain,&ri);sharedSeen={};return false;
     }
+    const uint32_t modSlot=taskgpu::ModBegin(sharedCommands.Get(),3,0);
     auto* image=sharedImages[index].texture;
     for(const auto& upload:atlasUploads)
         if(upload.queued)RecordCopies(sharedCommands.Get(),sharedMaster.Get(),upload.staging.upload.Get(),upload.copies.data(),upload.count);
@@ -2635,8 +2636,9 @@ bool FlushShared() {
     }
     for(auto& x:b)std::swap(x.Transition.StateBefore,x.Transition.StateAfter);
     sharedCommands->ResourceBarrier(2,b);
+    taskgpu::ModEnd(sharedCommands.Get(),modSlot);
     bool ok=Closed(sharedCommands.Get(),"close shared atlas copy list");
-    if(ok){ID3D12CommandList* lists[]={sharedCommands.Get()};queue->ExecuteCommandLists(1,lists);ok=SUCCEEDED(queue->Signal(fence.Get(),++fenceValue));}
+    if(ok){ID3D12CommandList* lists[]={sharedCommands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);ok=SUCCEEDED(queue->Signal(fence.Get(),++fenceValue));}
     if(ok) {
         sharedFence=fenceValue;sharedLag.Done(index);
         for(auto& upload:atlasUploads)if(upload.queued){upload.queued=false;upload.fence=fenceValue;}
@@ -8754,7 +8756,7 @@ bool SettleFrame() {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};XrFrameState waited{XR_TYPE_FRAME_STATE};
     const double waitStart=Milliseconds();
     timing.sinceEndMs=lastEndAtMs>0?waitStart-lastEndAtMs:0;
-    const auto result=pWaitFrame(session,&wi,&waited);timing.waitFrameMs=Milliseconds()-waitStart;
+    taskgpu::FrameMark(4);const auto result=pWaitFrame(session,&wi,&waited);timing.waitFrameMs=Milliseconds()-waitStart;taskgpu::FrameMark(5);
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if(!Check(result,"wait frame")||!Check(pBeginFrame(session,&bi),"begin frame")) {
         lateWait.Failed();lastTiming=timing;frame=false;return false;
@@ -8781,7 +8783,7 @@ bool Begin(bool pair=false) {
     } else {
         XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};frameState={XR_TYPE_FRAME_STATE};
         timing.sinceEndMs=lastEndAtMs>0?waitStart-lastEndAtMs:0;
-        const auto waited=pWaitFrame(session,&wi,&frameState);timing.waitFrameMs=Milliseconds()-waitStart;
+        taskgpu::FrameMark(4);const auto waited=pWaitFrame(session,&wi,&frameState);timing.waitFrameMs=Milliseconds()-waitStart;taskgpu::FrameMark(5);
         if(!Check(waited,"wait frame")){lateWait.Failed();return false;}
         timing.displayPeriodMs=double(frameState.predictedDisplayPeriod)*1e-6;
         XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
@@ -9553,6 +9555,7 @@ bool Copy(ID3D12Resource* src,Eye& e,reshade::api::command_queue* rq) {
     if(gpu)reinterpret_cast<ID3D12GraphicsCommandList*>(rq->get_immediate_command_list()->get_native())->EndQuery(gpuProfile.heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,eye*5+2);
     rq->flush_immediate_command_list(); // finish all ReShade writes before using the native queue.
     if(!Hr(e.allocator->Reset(),"reset allocator")||!Hr(e.commands->Reset(e.allocator.Get(),nullptr),"reset copy list"))return false;
+    const uint32_t modSlot=taskgpu::ModBegin(e.commands.Get(),0,int(eye));   // local: [debug] task_gpu's timeline
     ID3D12Resource* dest=e.images[e.index].texture;
     D3D12_RESOURCE_BARRIER barriers[2]{};
     for(auto& b:barriers){b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;}
@@ -9632,8 +9635,9 @@ bool Copy(ID3D12Resource* src,Eye& e,reshade::api::command_queue* rq) {
         e.commands->ResolveQueryData(gpuProfile.heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,eye*5,5,gpuProfile.readback.Get(),eye*5*sizeof(uint64_t));
         gpuProfile.resolved|=1u<<eye;
     }
+    taskgpu::ModEnd(e.commands.Get(),modSlot);
     if(!Hr(e.commands->Close(),"close copy list"))return false;
-    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);
+    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);
     if(!Hr(queue->Signal(fence.Get(),++fenceValue),"signal copy fence"))return false;
     e.copyFence=fenceValue;
     timing.copySubmitMs[eye]+=Milliseconds()-copyStart;
@@ -9694,6 +9698,7 @@ bool CopyMap(reshade::api::command_queue* rq) {
     if(!Acquire(e)||!WaitGpuValue(e.copyFence))return false;
     rq->flush_immediate_command_list();
     if(FAILED(e.allocator->Reset())||FAILED(e.commands->Reset(e.allocator.Get(),nullptr)))return false;
+    const uint32_t modSlot=taskgpu::ModBegin(e.commands.Get(),2,0);
     // The heading arrow over the hero (while the compass knows the heading),
     // the map turning with you (top-down only), and top-down itself.
     const uint32_t flags=(compassFrame?1u:0u)|(compassFrame&&MapTurnOn()&&MapTopDownOn()?4u:0u)|(MapTopDownOn()?8u:0u);
@@ -9738,8 +9743,9 @@ bool CopyMap(reshade::api::command_queue* rq) {
                        own?mapCopyTop:0,back,frame,floatmap::Grounded()?mapGroundTop:0,groundBearing,fullMap?fullmap::Span(w,h,false,topDown,mapZoom.Zoom(),drawnZoom):0.f)) {
         e.commands->Close();return false;
     }
+    taskgpu::ModEnd(e.commands.Get(),modSlot);
     if(!Closed(e.commands.Get(),"close map copy list"))return false;
-    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);
+    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);
     if(FAILED(queue->Signal(fence.Get(),++fenceValue)))return false;
     e.copyFence=fenceValue;e.copied=true;mapCopyOwn=own;return true;
 }
@@ -10448,6 +10454,7 @@ bool CopyUi(reshade::api::command_queue* rq) {
     if(!Acquire(e)||!WaitGpuValue(e.copyFence))return false;
     rq->flush_immediate_command_list();
     if(FAILED(e.allocator->Reset())||FAILED(e.commands->Reset(e.allocator.Get(),nullptr)))return false;
+    const uint32_t modSlot=taskgpu::ModBegin(e.commands.Get(),1,0);
     ID3D12Resource* dest=e.images[e.index].texture;
     // On the leather the game's translucent backdrop under the menu is taken out, so the hide
     // shows round the menu's art ([interactions] leather_backdrop=1 keeps it). The stash wants
@@ -10520,8 +10527,9 @@ bool CopyUi(reshade::api::command_queue* rq) {
         }
     }
     }   // not frozen
+    taskgpu::ModEnd(e.commands.Get(),modSlot);
     if(!Closed(e.commands.Get(),"close UI copy list"))return false;
-    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);
+    ID3D12CommandList* lists[]={e.commands.Get()};queue->ExecuteCommandLists(1,lists);taskgpu::ModSubmitted(modSlot);
     if(FAILED(queue->Signal(fence.Get(),++fenceValue)))return false;
     if(stashReadRecorded>=0){auto& r=stashReads[size_t(stashReadRecorded)];r.fence=fenceValue;r.pending=true;stashReadRecorded=-1;}
     e.copyFence=fenceValue;e.copied=true;std::copy_n(crop,4,uiCrop);if(chat)chatNativeCaptured=true;return true;
@@ -11870,7 +11878,7 @@ void EndPair() {
     // [render] async_submit: on its own thread when it can be (frame generation's bridge: never - late_wait.h).
     if(asyncsubmit::failedSince.exchange(false))placesKeptCount=0;   // the last one failed there: SteamVR kept none of its places
     asyncsubmit::wanted.store(asyncSubmitWanted.load()&&frameGenWanted.load()<100);
-    const auto submitted=asyncsubmit::Post(session,ei)?XR_SUCCESS:pEndFrame(session,&ei);Check(submitted,"end frame");
+    taskgpu::FrameMark(6);const auto submitted=asyncsubmit::Post(session,ei)?XR_SUCCESS:pEndFrame(session,&ei);Check(submitted,"end frame");
     lastEndAtMs=Milliseconds();
     if(XR_SUCCEEDED(submitted)) {
         static uint32_t remade=0,most=0,standInsMost=0;static ULONGLONG reportAt=0;
