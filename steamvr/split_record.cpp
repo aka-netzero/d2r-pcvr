@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <reshade.hpp>
 #include "MinHook.h"
 #include "split_record.h"
@@ -58,12 +59,37 @@ struct Ring {
 Ring g_rtv, g_dsv, g_uav;
 
 // --- a kept list ------------------------------------------------------------------------------------------------------
+// Bytes kept, grown by doubling and never cleared to zero; a Cap and its bytes are used again and again (a list
+// of 3000 draws keeps a few MB: made fresh each time, that was copying while growing and freeing it after).
+struct Bytes {
+    uint8_t* p = nullptr; size_t n = 0, cap = 0;
+    uint8_t* Add(size_t k) {
+        if (n + k > cap) { size_t nc = std::max<size_t>({cap * 2, n + k, size_t(1) << 20}); p = static_cast<uint8_t*>(std::realloc(p, nc)); if (!p) std::abort(); cap = nc; }
+        uint8_t* r = p + n; n += k; return r;
+    }
+    uint8_t* data() const { return p; }
+    size_t size() const { return n; }
+};
+struct Cmd { uint16_t op; uint32_t at; };
 struct Cap {
     L* list = nullptr;
     ID3D12PipelineState* initialPso = nullptr;
-    std::vector<uint8_t> buf;
+    Bytes buf;
+    std::vector<Cmd> cmds;   // where each command starts, written as it is kept
     uint32_t actions = 0, commands = 0;
 };
+std::mutex g_capMx;
+std::vector<Cap*> g_capPool;
+Cap* NewCap() {
+    { std::lock_guard lock(g_capMx); if (!g_capPool.empty()) { Cap* c = g_capPool.back(); g_capPool.pop_back(); return c; } }
+    Cap* c = new Cap; c->cmds.reserve(16384); return c;
+}
+void FreeCap(Cap* c) {
+    c->list = nullptr; c->initialPso = nullptr; c->buf.n = 0; c->cmds.clear(); c->actions = c->commands = 0;
+    std::lock_guard lock(g_capMx);
+    if (g_capPool.size() < 32) { g_capPool.push_back(c); return; }
+    std::free(c->buf.p); delete c;
+}
 struct Hdr { uint16_t op; uint16_t pad; uint32_t size; };
 // Which list each slot keeps is held apart from the Cap, so looking up never reads a Cap of another list (one
 // that another thread may be freeing). A list is recorded, closed and reset on different threads by the game,
@@ -76,10 +102,11 @@ std::atomic<int> g_nCap{0};
 
 template <class T> T* Put(Cap* c, uint16_t op, size_t extra = 0) {
     const size_t at = c->buf.size(), sz = (sizeof(Hdr) + sizeof(T) + extra + 7) & ~size_t(7);
-    c->buf.resize(at + sz);
-    Hdr* h = reinterpret_cast<Hdr*>(c->buf.data() + at); h->op = op; h->pad = 0; h->size = uint32_t(sz);
+    uint8_t* b = c->buf.Add(sz);
+    Hdr* h = reinterpret_cast<Hdr*>(b); h->op = op; h->pad = 0; h->size = uint32_t(sz);
+    c->cmds.push_back({op, uint32_t(at)});
     ++c->commands;
-    return new (c->buf.data() + at + sizeof(Hdr)) T{};
+    return new (b + sizeof(Hdr)) T{};
 }
 Cap* Find(L* s) {
     if (!g_nCap.load(std::memory_order_acquire)) return nullptr;
@@ -372,23 +399,17 @@ void Worker() {
 }
 
 // --- sending a kept list ----------------------------------------------------------------------------------------------
-struct Cmd { uint16_t op; uint32_t at; };
 void PlayRange(L* l, const Cap* c, const std::vector<Cmd>& cmds, size_t from, size_t to) {
     for (size_t i = from; i < to; ++i) PlayOne(l, cmds[i].op, c->buf.data() + cmds[i].at + sizeof(Hdr));
-}
-std::vector<Cmd> Index(const Cap* c) {
-    std::vector<Cmd> v; v.reserve(c->commands);
-    for (size_t at = 0; at < c->buf.size();) { const Hdr* h = reinterpret_cast<const Hdr*>(c->buf.data() + at); v.push_back({h->op, uint32_t(at)}); at += h->size; }
-    return v;
 }
 // Everything kept so far into the game's list, in order; the list goes on the old way.
 void Flush(Cap* c, int why) {
     Unslot(c);
-    const auto cmds = Index(c);
+    const auto& cmds = c->cmds;
     PlayRange(c->list, c, cmds, 0, cmds.size());
     s_flushed.fetch_add(1, std::memory_order_relaxed);
     if (why >= 0 && why < 80) s_flushOp[why].fetch_add(1, std::memory_order_relaxed);
-    delete c;
+    FreeCap(c);
 }
 void Report() {
     const ULONGLONG now = GetTickCount64(), at = s_reportAt.load();
@@ -410,7 +431,7 @@ void Report() {
 HRESULT Finish(Cap* c) {
     Unslot(c);
     const auto t0 = std::chrono::steady_clock::now();
-    const auto cmds = Index(c);
+    const auto& cmds = c->cmds;
     const int want = std::clamp(g_pieces.load(), 2, 8);
     int pieces = c->actions >= uint32_t(want) * 24 ? want : 1;
     std::vector<Extra*> extras;
@@ -467,7 +488,7 @@ HRESULT Finish(Cap* c) {
         s_split.fetch_add(1, std::memory_order_relaxed); s_pieces.fetch_add(uint32_t(pieces), std::memory_order_relaxed);
     }
     L* game = c->list;
-    delete c;
+    FreeCap(c);
     s_finishUs.fetch_add(uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
     Report();
     return reinterpret_cast<CloseFn>(g_orig[9])(game);
@@ -485,12 +506,12 @@ bool TaskWanted() {
     return false;
 }
 HRESULT STDMETHODCALLTYPE HReset(L* s, ID3D12CommandAllocator* a, ID3D12PipelineState* pso) {
-    if (Cap* c = Find(s)) { Unslot(c); delete c; }   // reset while kept (never closed): what was kept is dropped, as Reset drops it
+    if (Cap* c = Find(s)) { Unslot(c); FreeCap(c); }   // reset while kept (never closed): what was kept is dropped, as Reset drops it
     Detach(s);
     const HRESULT hr = reinterpret_cast<ResetFn>(g_orig[10])(s, a, pso);
     if (SUCCEEDED(hr) && g_ready.load(std::memory_order_relaxed) && g_wanted.load(std::memory_order_relaxed) && s->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && TaskWanted()) {
-        Cap* c = new Cap; c->list = s; c->initialPso = pso; c->buf.reserve(256 * 1024);
-        if (!Slot(c)) delete c;
+        Cap* c = NewCap(); c->list = s; c->initialPso = pso;
+        if (!Slot(c)) FreeCap(c);
     }
     return hr;
 }
