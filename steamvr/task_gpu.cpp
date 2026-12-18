@@ -239,7 +239,9 @@ void Work(command_list* cl, uint32_t slot, bool compute, uint64_t groups) {
 void Pipeline(command_list* cl, uint32_t slot, pipeline_stage stages, pipeline p) {
     if (!On(slot)) return;
     Book& b = book[slot];
-    const bool compute = (uint32_t(stages) & uint32_t(pipeline_stage::compute_shader)) != 0;
+    // D3D12's SetPipelineState comes with every stage set: what the pipeline is, its own shader says.
+    const Shader s = ShaderOf(p.handle);
+    const bool compute = s.stage ? s.stage == 'c' : (uint32_t(stages) & uint32_t(pipeline_stage::all_graphics)) == 0;
     if (compute) {
         if (p.handle != b.cs && b.cur.dispatches) Cut(reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native()), slot, false);
         b.cs = p.handle;
@@ -715,6 +717,8 @@ void Register(void (*log)(const char*)) {
         reshade::register_event<reshade::addon_event::copy_resource>(&OnCopy);
         reshade::register_event<reshade::addon_event::init_pipeline>(&steps::OnInitPipeline);
     });
+    // The settings may have been read before there was a log to say so.
+    if (steps::wanted.load()) Say(steps::dump.load() ? "Frame task GPU steps: on ([debug] task_gpu_steps=1), shaders to logs\\shaders" : "Frame task GPU steps: on ([debug] task_gpu_steps=1)");
 }
 void Request(unsigned request, unsigned pairs) {
     static unsigned last = 0;
