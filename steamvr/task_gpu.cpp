@@ -31,6 +31,7 @@ void (*logger)(const char*) = nullptr;
 void Say(const char* s) { if (logger) logger(s); }
 
 std::atomic<bool> active{false};        // a capture runs: lists are timed
+std::atomic<bool> trackTasks{false};    // the render task each thread is in is kept (split_record: CurrentTaskName)
 std::atomic<bool> listTagging{false};   // Replay on: each list's render task is kept (EnableListTasks)
 std::mutex listTaskMutex;
 std::unordered_map<const void*, uint64_t> listTask;   // a native list -> the render tasks that recorded in it since its reset (bit 63: outside any)
@@ -504,7 +505,9 @@ void Request(unsigned request, unsigned pairs) {
     char line[160]; std::snprintf(line, sizeof line, "Frame task GPU: capture of %u pairs asked ([debug] task_gpu=%u); the render task hooks must be in ([debug] draw_sampler)", remaining, request);
     Say(line);
 }
-bool Active() noexcept { return active.load(std::memory_order_relaxed) || listTagging.load(std::memory_order_relaxed); }
+bool Active() noexcept { return active.load(std::memory_order_relaxed) || listTagging.load(std::memory_order_relaxed) || trackTasks.load(std::memory_order_relaxed); }
+void TrackTasks() noexcept { trackTasks = true; }
+const char* CurrentTaskName() noexcept { return t_task >= 0 && t_task < OutsideTasks && names[t_task][0] ? names[t_task] : nullptr; }
 void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
     if (index >= OutsideTasks) { t_task = -1; return; }
     t_task = index; t_tagged = nullptr; t_taskList = nullptr;

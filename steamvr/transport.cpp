@@ -151,6 +151,7 @@
 #include "../vr/screenshot.h"
 #include "vr_keyboard.h"
 #include "task_gpu.h"
+#include "split_record.h"
 #include "wrist_chat.h"
 #include "wrist_chat_ui.h"
 #include "../vr/wrist_chat_native.h"
@@ -10762,7 +10763,7 @@ void Register(LogFn log,PanelFn panel,PanelFn world,PanelFn toggle) {
     reshade::register_event<reshade::addon_event::create_pipeline>(&PipelineCreating);
     reshade::register_event<reshade::addon_event::init_pipeline>(&PipelineCreated);
     foveation::Register(log);
-    taskgpu::Register(log);   // local: [debug] task_gpu
+    taskgpu::Register(log);splitrec::Register();   // local: [debug] task_gpu
     effectslayer::Register(log);
     resolution::Register(log);
     registered=true;Say("Frame OpenXR: registered D3D12 capture; awaiting game Present");

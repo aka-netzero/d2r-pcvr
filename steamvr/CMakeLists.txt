@@ -224,7 +224,7 @@ target_include_directories(haptic-pulse-test PRIVATE ${OPENXR_SDK}/include)
 target_link_libraries(haptic-pulse-test PRIVATE framevr-runtime)
 add_executable(thread-stats-test thread_stats_test.cpp)
 # [debug] draw_sampler: where the draw thread's time goes in an eye pass (draw_sampler.h the tables, draw_sampler_capture.cpp the sampling)
-target_sources(d2rl-pcvr PRIVATE draw_sampler_capture.cpp task_gpu.cpp ${ROOT}/vr/render_task_hooks.cpp)   # render_task_hooks: the game's render tasks and drain, timed during a capture
+target_sources(d2rl-pcvr PRIVATE draw_sampler_capture.cpp task_gpu.cpp ${ROOT}/steamvr/split_record.cpp ${ROOT}/vr/render_task_hooks.cpp)   # render_task_hooks: the game's render tasks and drain, timed during a capture
 target_sources(d2rl-pcvr PRIVATE ${ROOT}/vr/game_patches.cpp)   # [game_patches]: small changes to the game's render code, each with a switch
 add_executable(cull-volume-test cull_volume_test.cpp)   # [game_patches] cull_once: one cull volume for both eyes, and the second eye proven inside it
 add_executable(game-patch-plan-test game_patch_plan_test.cpp)   # fingerprints with bytes left out; the bytes a patch writes for given addresses
@@ -847,3 +847,8 @@ endif()
 if(CMAKE_HOST_WIN32)
   add_test(NAME recorded-sound-matcher-test COMMAND "${CMAKE_CURRENT_BINARY_DIR}/voice/voice-recognition.exe" --sound-test)
 endif()
+# local (2026-12-18): split_record on a real D3D12 device - the same picture recorded the old way and split
+add_executable(split-record-test split_record_test.cpp split_record.cpp)
+target_include_directories(split-record-test PRIVATE ${ROOT}/external/reshade/include)
+target_link_libraries(split-record-test PRIVATE minhook d3d12 dxgi d3dcompiler)
+add_test(NAME split-record-test COMMAND split-record-test)

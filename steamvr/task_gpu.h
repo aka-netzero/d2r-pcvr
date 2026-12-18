@@ -40,5 +40,9 @@ bool ReplaySkips(const void* list) noexcept;
 // [stereo] replay_keep_state: the resources these tasks write by UAV (their simulation state) and the state each was
 // left in; Replay saves them before the right eye's replay and puts them back after, so the state steps once a pair.
 void KeepStateOf(const char* names);
+// Local (2026-12-18), for split_record: the render task this thread is running (its name), or null. TrackTasks makes the
+// render task hooks report each task's start and end without timing anything.
+void TrackTasks() noexcept;
+const char* CurrentTaskName() noexcept;
 void KeptState(std::vector<std::pair<void*, uint32_t>>& out, bool addRef);   // pointers are ID3D12Resource*
 }  // namespace taskgpu
