@@ -5,6 +5,9 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <shared_mutex>
+#include <new>
 #include <map>
 #include <vector>
 #include <algorithm>
@@ -67,7 +70,7 @@ const uint64_t* stamps = nullptr;       // the readback buffer, mapped for good
 double msPerTick = 0;
 std::atomic<bool> ready{false}, failed{false};
 
-struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; std::atomic<int8_t> queue{-1}; };
+struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; std::atomic<int8_t> queue{-1}; ID3D12GraphicsCommandList* list = nullptr; };
 // Every timed span by the queue it ran on (direct 0, compute 2), for how busy the GPU really was: [queue] start, end ticks.
 std::vector<std::pair<uint64_t, uint64_t>> spans[3];
 SlotInfo info[Slots];                   // state: 0 free, 1 started, 2 closed (resolve recorded)
@@ -89,6 +92,212 @@ std::atomic<uint32_t> nExecAll{0}, nExecTagged{0}, nExecQ[4]{}, nZeroA{0}, nZero
 using CloseFn = HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
 CloseFn originalClose = nullptr;
 std::atomic<bool> closeHooked{false};
+
+// --- The steps inside a timed list ([debug] task_gpu_steps; local, 2026-12-18) ---------------------------------------
+// task_gpu says how long each render task's lists ran on the GPU; this says what inside them took the time. A timed
+// list is cut into steps at each change of render targets, render pass, barrier, or compute shader, with a timestamp
+// at each cut. A step is described by what it drew into (the first target's size and format, a depth buffer), how many
+// draws and dispatches (and thread groups) it ran, and the shader of its first draw or dispatch: a hash of the pixel
+// shader (else the vertex shader) or the compute shader. [debug] shader_dump writes each shader the game makes once,
+// as logs\shaders\<hash>.<ps|vs|cs>, to read with dxc -dumpbin. The timestamps between steps keep the GPU from
+// overlapping them: the capture runs a little slower, and each step is timed nearly as if alone.
+namespace steps {
+constexpr uint32_t PerSlot = 64;   // timestamps a list: the start, then one at the end of each step
+std::atomic<bool> wanted{false}, dump{false}, ready{false}, failed{false};
+ComPtr<ID3D12QueryHeap> heap;
+ComPtr<ID3D12Resource> readback;
+struct Step { uint64_t shader = 0; uint32_t w = 0, h = 0, draws = 0, dispatches = 0; uint64_t groups = 0; uint16_t fmt = 0; uint8_t rts = 0; char stage = 0; bool depth = false; };
+struct Book {
+    uint32_t n = 0;                                    // timestamps written; step k ends at timestamp k+1
+    Step cur;                                          // the step being recorded
+    uint32_t tw = 0, th = 0; uint16_t tfmt = 0; uint8_t trts = 0; bool tdepth = false;   // the targets bound now
+    uint64_t gfx = 0, cs = 0;                          // the pipelines bound now
+    Step s[PerSlot];
+};
+Book* book = nullptr;   // one per slot, made with the heap
+struct Shader { uint64_t hash = 0; char stage = 0; };
+std::shared_mutex shMx;
+std::unordered_map<uint64_t, Shader> shaderOf;   // a pipeline handle -> its shader
+std::atomic<uint32_t> pipelinesSeen{0}, shadersDumped{0};
+std::mutex dumpMx;
+std::unordered_set<uint64_t> dumpedHashes;
+std::wstring dumpDir;
+
+uint64_t Fnv(const void* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) { h ^= static_cast<const uint8_t*>(p)[i]; h *= 1099511628211ull; }
+    return h;
+}
+std::wstring LogsFolder() {
+    HMODULE self = nullptr; wchar_t path[MAX_PATH]{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&LogsFolder), &self)) return {};
+    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    std::wstring folder(path, n);
+    for (int up = 0; up < 2; ++up) { const auto cut = folder.find_last_of(L"\\/"); if (cut == std::wstring::npos) return {}; folder.resize(cut); }
+    return folder + L"\\logs";
+}
+// Every pipeline the game makes: its pixel (else vertex) or compute shader's hash; with [debug] shader_dump, the shader.
+void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_subobject* objects, pipeline p) {
+    Shader found; const shader_desc* code = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto t = objects[i].type;
+        const char stage = t == pipeline_subobject_type::compute_shader ? 'c' : t == pipeline_subobject_type::pixel_shader ? 'p' : t == pipeline_subobject_type::vertex_shader ? 'v' : 0;
+        if (!stage || !objects[i].data || !objects[i].count) continue;
+        const auto* d = static_cast<const shader_desc*>(objects[i].data);
+        if (!d->code || !d->code_size) continue;
+        if (found.stage && !(found.stage == 'v' && stage == 'p')) continue;   // the pixel shader names a draw better than its vertex shader
+        found = {Fnv(d->code, d->code_size), stage}; code = d;
+    }
+    if (!found.stage || !p.handle) return;
+    pipelinesSeen.fetch_add(1, std::memory_order_relaxed);
+    { std::unique_lock lock(shMx); shaderOf[p.handle] = found; }
+    if (!dump.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(dumpMx);
+    if (!dumpedHashes.insert(found.hash).second) return;
+    if (dumpDir.empty()) { dumpDir = LogsFolder(); if (dumpDir.empty()) return; dumpDir += L"\\shaders"; CreateDirectoryW(dumpDir.c_str(), nullptr); }
+    wchar_t name[64]; std::swprintf(name, 64, L"\\%016llx.%cs", (unsigned long long)found.hash, wchar_t(found.stage));
+    const std::wstring file = dumpDir + name;
+    if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) return;   // from an earlier session
+    if (FILE* f = _wfopen(file.c_str(), L"wb")) { fwrite(code->code, 1, code->code_size, f); fclose(f); shadersDumped.fetch_add(1, std::memory_order_relaxed); }
+}
+Shader ShaderOf(uint64_t pipe) {
+    if (!pipe) return {};
+    std::shared_lock lock(shMx);
+    const auto it = shaderOf.find(pipe);
+    return it == shaderOf.end() ? Shader{} : it->second;
+}
+std::mutex setupMx;
+bool Setup(ID3D12Device* device) {
+    if (ready.load()) return true;
+    std::lock_guard lock(setupMx);
+    if (ready.load()) return true;
+    if (failed.load()) return false;
+    D3D12_QUERY_HEAP_DESC q{}; q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count = Slots * PerSlot;
+    bool ok = SUCCEEDED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&heap)));
+    if (ok) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{}; rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = uint64_t(Slots) * PerSlot * sizeof(uint64_t);
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ok = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+    }
+    if (ok) book = new (std::nothrow) Book[Slots];
+    if (!ok || !book) { failed = true; Say("Frame task GPU steps: could not make the step timestamps (query heap or readback): no step times"); return false; }
+    ready = true;
+    return true;
+}
+bool Work(const Step& s) { return s.draws || s.dispatches; }
+// The step so far ends here (if it did anything): its timestamp, and a new step with the same targets. A full list
+// keeps adding to its last step; the last timestamp is kept for the Close.
+void Cut(ID3D12GraphicsCommandList* list, uint32_t slot, bool atClose) {
+    Book& b = book[slot];
+    if (!Work(b.cur) || b.n == 0 || b.n >= PerSlot || (!atClose && b.n >= PerSlot - 1)) return;
+    list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * PerSlot + b.n);
+    b.s[b.n - 1] = b.cur; ++b.n; b.cur = {};
+}
+void Begin(ID3D12GraphicsCommandList* list, uint32_t slot) {
+    if (!wanted.load(std::memory_order_relaxed)) return;
+    if (!ready.load()) {
+        ComPtr<ID3D12Device> device;
+        if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !Setup(device.Get())) return;
+    }
+    Book& b = book[slot];
+    b.n = 0; b.cur = {}; b.tw = b.th = 0; b.tfmt = 0; b.trts = 0; b.tdepth = false; b.gfx = b.cs = 0;
+    list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * PerSlot); b.n = 1;
+}
+// At the list's Close, before its slot is marked closed: the last step's end, and the stamps resolved in the list.
+void Close(ID3D12GraphicsCommandList* list, uint32_t slot) {
+    if (!ready.load() || !book) return;
+    Book& b = book[slot];
+    if (!b.n) return;
+    Cut(list, slot, true);
+    list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * PerSlot, b.n, readback.Get(), uint64_t(slot) * PerSlot * sizeof(uint64_t));
+}
+bool On(uint32_t slot) { return slot != UINT32_MAX && ready.load(std::memory_order_relaxed) && book && book[slot].n; }
+void Targets(command_list* cl, uint32_t slot, resource_view rtv, uint32_t count, bool depth) {
+    if (!On(slot)) return;
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
+    Cut(list, slot, false);
+    Book& b = book[slot];
+    b.tw = b.th = 0; b.tfmt = 0; b.trts = uint8_t(count); b.tdepth = depth;
+    if (count && rtv.handle) {
+        device* dev = cl->get_device();
+        const resource r = dev->get_resource_from_view(rtv);
+        if (r.handle) { const resource_desc d = dev->get_resource_desc(r); if (d.type != resource_type::buffer) { b.tw = d.texture.width; b.th = d.texture.height; b.tfmt = uint16_t(d.texture.format); } }
+    }
+}
+void Work(command_list* cl, uint32_t slot, bool compute, uint64_t groups) {
+    if (!On(slot)) return;
+    Book& b = book[slot];
+    if (!Work(b.cur)) {
+        b.cur.w = b.tw; b.cur.h = b.th; b.cur.fmt = b.tfmt; b.cur.rts = b.trts; b.cur.depth = b.tdepth;
+        const Shader s = ShaderOf(compute ? b.cs : b.gfx);
+        b.cur.shader = s.hash; b.cur.stage = s.stage ? s.stage : compute ? 'c' : 'p';
+    }
+    if (compute) { ++b.cur.dispatches; b.cur.groups += groups; } else ++b.cur.draws;
+}
+void Pipeline(command_list* cl, uint32_t slot, pipeline_stage stages, pipeline p) {
+    if (!On(slot)) return;
+    Book& b = book[slot];
+    const bool compute = (uint32_t(stages) & uint32_t(pipeline_stage::compute_shader)) != 0;
+    if (compute) {
+        if (p.handle != b.cs && b.cur.dispatches) Cut(reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native()), slot, false);
+        b.cs = p.handle;
+    } else b.gfx = p.handle;
+}
+void Barrier(command_list* cl, uint32_t slot) {
+    if (On(slot)) Cut(reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native()), slot, false);
+}
+// The sums, by what a step is: its task, the targets, the kind of work and the shader.
+struct Agg { double ms[2] = {}; uint32_t n[2] = {}; uint64_t draws = 0, dispatches = 0, groups = 0; uint32_t firstAt = UINT32_MAX; };
+std::map<std::string, Agg> sums;
+uint32_t stepsRead = 0, stepsBad = 0;
+void Reset() { sums.clear(); stepsRead = stepsBad = 0; }
+void Harvest(uint32_t slot, int task, int eye, const char* taskName) {
+    if (!ready.load() || !book) return;
+    Book& b = book[slot];
+    if (b.n < 2) { b.n = 0; return; }
+    void* fresh = nullptr; const SIZE_T at = SIZE_T(slot) * PerSlot * sizeof(uint64_t);
+    D3D12_RANGE range{at, at + b.n * sizeof(uint64_t)}, none{0, 0};
+    if (FAILED(readback->Map(0, &range, &fresh)) || !fresh) { b.n = 0; return; }
+    const uint64_t* st = static_cast<const uint64_t*>(fresh) + size_t(slot) * PerSlot;
+    for (uint32_t k = 0; k + 1 < b.n; ++k) {
+        const Step& s = b.s[k];
+        if (!st[k] || st[k + 1] < st[k] || double(st[k + 1] - st[k]) * msPerTick > 100.0) { ++stepsBad; continue; }
+        char key[200];
+        std::snprintf(key, sizeof key, "%-28.28s | %s %4ux%-4u fmt %3u%s%s | %cs %016llx", taskName, s.dispatches ? "compute" : "draw   ",
+                      s.w, s.h, unsigned(s.fmt), s.rts > 1 ? " +MRT" : "    ", s.depth ? " +depth" : "       ", s.stage ? s.stage : '?', (unsigned long long)s.shader);
+        Agg& a = sums[key];
+        a.ms[eye] += double(st[k + 1] - st[k]) * msPerTick; ++a.n[eye];
+        a.draws += s.draws; a.dispatches += s.dispatches; a.groups += s.groups; a.firstAt = std::min(a.firstAt, k);
+        ++stepsRead;
+    }
+    readback->Unmap(0, &none);
+    b.n = 0;
+    (void)task;
+}
+void Report(uint32_t pairs) {
+    char line[400];
+    std::snprintf(line, sizeof line, "Frame task GPU steps: %u steps read, %u bad; %zu kinds; pipelines with a known shader %u, shaders written %u%s",
+                  stepsRead, stepsBad, sums.size(), pipelinesSeen.load(), shadersDumped.load(), dump.load() ? " (logs\\shaders)" : "");
+    Say(line);
+    if (!pairs) return;
+    std::vector<std::pair<double, const std::string*>> v;
+    for (const auto& [k, a] : sums) v.emplace_back(a.ms[0] + a.ms[1], &k);
+    std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+    Say("Frame task GPU steps: ms a pair (left, right) | a step's count a pair | draws, dispatches (thread groups) a step | task | what | shader");
+    int shown = 0;
+    for (const auto& [ms, k] : v) {
+        if (++shown > 70 || ms / pairs < 0.01) break;
+        const Agg& a = sums[*k];
+        const double steps = double(a.n[0] + a.n[1]);
+        std::snprintf(line, sizeof line, "Frame task GPU steps: %6.3f (%5.3f, %5.3f) | %5.1f | %7.1f, %5.1f (%9.0f) | %s | first at step %u",
+                      ms / pairs, a.ms[0] / pairs, a.ms[1] / pairs, steps / pairs, steps ? a.draws / steps : 0, steps ? a.dispatches / steps : 0,
+                      steps ? double(a.groups) / steps : 0, k->c_str(), a.firstAt);
+        Say(line);
+    }
+}
+}  // namespace steps
 
 bool Setup(ID3D12GraphicsCommandList* list) {
     if (ready.load()) return true;
@@ -143,6 +352,7 @@ bool Setup(ID3D12GraphicsCommandList* list) {
                 if (slot != UINT32_MAX) {
                     self->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
                     self->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, readback.Get(), uint64_t(slot) * 2 * sizeof(uint64_t));
+                    steps::Close(self, slot);
                     info[slot].state.store(2, std::memory_order_release); nCloseMatched.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -165,37 +375,44 @@ bool Setup(ID3D12GraphicsCommandList* list) {
 // tasks run): its start timestamp, once until it is closed. The thread's last tagged list is remembered, so the
 // many draws after the first cost one compare.
 thread_local ID3D12GraphicsCommandList* t_tagged = nullptr;
-void Tag(command_list* cl, bool reset) {
+thread_local uint32_t t_slot = UINT32_MAX;   // t_tagged's slot, if it is timed (the steps inside it: steps::)
+// The slot of the list being recorded, if it is timed (UINT32_MAX if not).
+uint32_t Tag(command_list* cl, bool reset) {
     if (listTagging.load(std::memory_order_relaxed)) {   // Replay: which render tasks record in the list (once per list and task)
         const void* l = cl->get_native() ? reinterpret_cast<const void*>(cl->get_native()) : nullptr;
         const uint64_t bit = t_task >= 0 && t_task < OutsideTasks ? 1ull << t_task : 1ull << 63;
         if (l && (l != t_taskList || bit != t_taskBit)) { t_taskList = l; t_taskBit = bit; std::lock_guard lock(listTaskMutex); listTask[l] |= bit; }
     }
-    if (!active.load(std::memory_order_relaxed) || failed.load()) return;
+    if (!active.load(std::memory_order_relaxed) || failed.load()) return UINT32_MAX;
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
-    if (!list || (!reset && list == t_tagged)) return;
-    t_tagged = list;
-    if (!reset) { std::lock_guard lock(listMutex); if (open.count(list)) return; }   // tagged already (by another thread's draw)
+    if (!list) return UINT32_MAX;
+    if (!reset && list == t_tagged) {   // the thread's last list: still open under the slot it had? (closed, or moved on: look again)
+        if (t_slot == UINT32_MAX || (info[t_slot].list == list && info[t_slot].state.load(std::memory_order_acquire) == 1)) return t_slot;
+    }
+    t_tagged = list; t_slot = UINT32_MAX;
+    if (!reset) { std::lock_guard lock(listMutex); if (const auto it = open.find(list); it != open.end()) return t_slot = it->second; }   // tagged already (by another thread's draw)
     nReset.fetch_add(1, std::memory_order_relaxed);
     const D3D12_COMMAND_LIST_TYPE type = list->GetType();
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) { nType.fetch_add(1); return; }
-    if (!Setup(list)) return;
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) { nType.fetch_add(1); return UINT32_MAX; }
+    if (!Setup(list)) return UINT32_MAX;
     int eye = eyeNow.load(std::memory_order_relaxed);
     int bucket = t_task >= 0 ? t_task : OutsideTasks;
     if (eye < 0) { nNoEye.fetch_add(1); eye = lastEye.load(std::memory_order_relaxed); bucket = BetweenPasses; }
     uint32_t slot = nextSlot.fetch_add(1) % Slots;
     uint32_t expected = 0;
-    if (!info[slot].state.compare_exchange_strong(expected, 1)) { ++dropped; return; }   // still in flight: skip this list
-    info[slot].pair = pairNow.load(); info[slot].task = int8_t(bucket); info[slot].eye = int8_t(eye); info[slot].queue.store(-1);
+    if (!info[slot].state.compare_exchange_strong(expected, 1)) { ++dropped; return UINT32_MAX; }   // still in flight: skip this list
+    info[slot].pair = pairNow.load(); info[slot].task = int8_t(bucket); info[slot].eye = int8_t(eye); info[slot].queue.store(-1); info[slot].list = list;
     { std::lock_guard lock(listMutex); open[list] = slot; }
     list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2); nStart.fetch_add(1);
+    steps::Begin(list, slot);
+    return t_slot = slot;
 }
 
 // ReShade calls this BEFORE the list's Reset (reshade_events.hpp): a stamp written here lands in the old contents and
 // is wiped. So the start stamp waits for the list's first command after it (Tag from the events below).
 void OnReset(command_list* cl) {
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
-    if (list == t_tagged) t_tagged = nullptr;
+    if (list == t_tagged) { t_tagged = nullptr; t_slot = UINT32_MAX; }
     if (list == t_taskList) t_taskList = nullptr;
     if (list == t_drawList) t_drawList = nullptr;
     if (listTagging.load(std::memory_order_relaxed)) { std::lock_guard lock(listTaskMutex); listTask.erase(list); listDraws.erase(list); }   // reused: not that task's any more
@@ -315,7 +532,7 @@ void OnDestroy(device*, resource r) {
     keepRes.erase(r.handle);
 }
 void OnBarrier(command_list* cl, uint32_t count, const resource* rs, const resource_usage* olds, const resource_usage* news) {
-    Tag(cl, false);
+    steps::Barrier(cl, Tag(cl, false));
     if (listTagging.load(std::memory_order_relaxed)) {
         const bool keepTask = t_task >= 0 && t_task < OutsideTasks && names[t_task][0];
         std::lock_guard lock(listTaskMutex);
@@ -337,7 +554,9 @@ void OnBarrier(command_list* cl, uint32_t count, const resource* rs, const resou
         if (kind) carry::Touch(cl, rs[i], kind, carry::Reads(o) && !carry::Writes(o));
     }
 }
-void OnTargets(command_list* cl, uint32_t, const resource_view*, resource_view) { Tag(cl, false); }
+void OnTargets(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view dsv) {
+    steps::Targets(cl, Tag(cl, false), count && rtvs ? rtvs[0] : resource_view{0}, count, dsv.handle != 0);
+}
 bool OnClearDepth(command_list* cl, resource_view v, const float*, const uint8_t*, uint32_t rects, const rect*) {
     Tag(cl, false);
     if (active.load(std::memory_order_relaxed) && !rects) carry::Touch(cl, cl->get_device()->get_resource_from_view(v), carry::W, false);
@@ -365,16 +584,19 @@ void OnExecute(command_queue* q, command_list* cl) {
     ++nExecQ[t < 4 ? t : 3];
     info[slot].queue.store(int8_t(t), std::memory_order_relaxed);
 }
-void OnPipeline(command_list* cl, pipeline_stage, pipeline) { Tag(cl, false); }
-bool OnBeginPass(command_list* cl, uint32_t, const render_pass_render_target_desc*, const render_pass_depth_stencil_desc*, render_pass_flags) { Tag(cl, false); return false; }
-bool OnDraw(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) { Tag(cl, false); MarkDraw(cl); return false; }
-bool OnDrawIndexed(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Tag(cl, false); MarkDraw(cl); return false; }
+void OnPipeline(command_list* cl, pipeline_stage stages, pipeline p) { steps::Pipeline(cl, Tag(cl, false), stages, p); }
+bool OnBeginPass(command_list* cl, uint32_t count, const render_pass_render_target_desc* rts, const render_pass_depth_stencil_desc* ds, render_pass_flags) {
+    steps::Targets(cl, Tag(cl, false), count && rts ? rts[0].view : resource_view{0}, count, ds && ds->view.handle);
+    return false;
+}
+bool OnDraw(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) { steps::Work(cl, Tag(cl, false), false, 0); MarkDraw(cl); return false; }
+bool OnDrawIndexed(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { steps::Work(cl, Tag(cl, false), false, 0); MarkDraw(cl); return false; }
 bool OnIndirect(command_list* cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t) {
-    Tag(cl, false);
+    steps::Work(cl, Tag(cl, false), type == indirect_command::dispatch, 0);
     if (type != indirect_command::dispatch) MarkDraw(cl);   // unknown (ExecuteIndirect's) counts as a draw: kept
     return false;
 }
-bool OnDispatch(command_list* cl, uint32_t, uint32_t, uint32_t) { Tag(cl, false); return false; }
+bool OnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) { steps::Work(cl, Tag(cl, false), true, uint64_t(x) * y * z); return false; }
 
 void Harvest(bool all) {
     if (!ready.load()) return;
@@ -393,6 +615,7 @@ void Harvest(bool all) {
                 sumMs[i.eye][i.task] += double(b - a) * msPerTick; ++lists[i.eye][i.task]; ++nOk;
                 const int q = i.queue.load(std::memory_order_relaxed);
                 if (q == 0 || q == 2) spans[q].emplace_back(a, b);
+                steps::Harvest(s, i.task, i.eye, names[i.task][0] ? names[i.task] : "?");
             }
             else if (!a || !b) { ++nZero; if (!a) ++nZeroA; if (!b) ++nZeroB; } else ++nBad;
         }
@@ -490,6 +713,7 @@ void Register(void (*log)(const char*)) {
         reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(&OnClearDepth);
         reshade::register_event<reshade::addon_event::clear_render_target_view>(&OnClearColor);
         reshade::register_event<reshade::addon_event::copy_resource>(&OnCopy);
+        reshade::register_event<reshade::addon_event::init_pipeline>(&steps::OnInitPipeline);
     });
 }
 void Request(unsigned request, unsigned pairs) {
@@ -499,7 +723,7 @@ void Request(unsigned request, unsigned pairs) {
     if (!request) { active = false; return; }
     std::memset(sumMs, 0, sizeof sumMs); std::memset(lists, 0, sizeof lists);
     for (auto& v : spans) v.clear();
-    carry::Reset();
+    carry::Reset(); steps::Reset();
     std::strcpy(names[OutsideTasks], "(eye pass, outside the render tasks)");
     std::strcpy(names[BetweenPasses], "(outside the eye passes, after this eye)");
     pairsCaptured = 0; dropped = 0; remaining = pairs ? pairs : 360; drain = 0;
@@ -507,6 +731,10 @@ void Request(unsigned request, unsigned pairs) {
     active = true;
     char line[160]; std::snprintf(line, sizeof line, "Frame task GPU: capture of %u pairs asked ([debug] task_gpu=%u); the render task hooks must be in ([debug] draw_sampler)", remaining, request);
     Say(line);
+}
+void SetSteps(bool on, bool dumpShaders) {
+    if (steps::wanted.exchange(on) != on) Say(on ? "Frame task GPU steps: on ([debug] task_gpu_steps=1) - each capture also times the steps inside the lists" : "Frame task GPU steps: off");
+    if (steps::dump.exchange(dumpShaders) != dumpShaders && dumpShaders) Say("Frame task GPU steps: shaders the game makes from now on are written to logs\\shaders ([debug] shader_dump=1)");
 }
 bool Active() noexcept { return active.load(std::memory_order_relaxed) || listTagging.load(std::memory_order_relaxed) || trackTasks.load(std::memory_order_relaxed); }
 void TrackTasks() noexcept { trackTasks = true; }
@@ -537,7 +765,7 @@ void EndPair() noexcept {
         if (ready.load() && remaining && !--remaining) { active = false; drain = Lag + 2; }
     } else if (drain) {
         Harvest(false);
-        if (!--drain) { Harvest(true); Report(); carry::Report(); }
+        if (!--drain) { Harvest(true); Report(); if (steps::wanted.load()) steps::Report(pairsCaptured); carry::Report(); }
     }
 }
 

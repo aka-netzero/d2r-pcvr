@@ -20,6 +20,9 @@ namespace taskgpu {
 void Register(void (*log)(const char*));
 // [debug] task_gpu: a number other than 0 and other than the last one starts one capture of `pairs` pairs.
 void Request(unsigned request, unsigned pairs);
+// Local (2026-12-18): [debug] task_gpu_steps - a capture also times the steps inside each list (targets, barriers,
+// compute shaders; task_gpu.cpp steps::); [debug] shader_dump - each shader the game makes, to logs\shaders.
+void SetSteps(bool on, bool dumpShaders);
 // From the render task hooks, around a task's run, on the thread that runs it.
 bool Active() noexcept;
 void TaskEnter(uint8_t index, uint64_t namePointer) noexcept;
