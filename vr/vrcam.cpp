@@ -1214,7 +1214,8 @@ void LoadSettings() {
     #ifdef D2RVR_NATIVE_OPENXR
     framevr::profile::Request(GetPrivateProfileIntW(L"debug",L"profile_capture",0,g_iniPath));
     taskgpu::Request(GetPrivateProfileIntW(L"debug",L"task_gpu",0,g_iniPath),GetPrivateProfileIntW(L"debug",L"task_gpu_pairs",360,g_iniPath));   // local: steamvr/task_gpu.h
-    taskgpu::SetSteps(GetPrivateProfileIntW(L"debug",L"task_gpu_steps",0,g_iniPath)!=0,GetPrivateProfileIntW(L"debug",L"shader_dump",0,g_iniPath)!=0);   // local: the steps inside the lists
+    taskgpu::SetSteps(GetPrivateProfileIntW(L"debug",L"task_gpu_steps",0,g_iniPath)!=0,GetPrivateProfileIntW(L"debug",L"shader_dump",0,g_iniPath)!=0);
+    taskgpu::ConfigureClockProbe(GetPrivateProfileIntW(L"debug",L"clock_probe",0,g_iniPath)!=0);   // local: does drawing read the clock?   // local: the steps inside the lists
     billboards::ConfigurePortalCenters(IniB(L"debug",L"portal_centers",true));
     billboards::ConfigureBoneArmorHeight(IniF(L"render",L"bone_armor_height",-1));   // missing: default, just above the floor
     framevr::profile::ConfigureGpu(IniB(L"debug",L"profile_gpu",true));

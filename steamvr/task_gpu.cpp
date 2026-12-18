@@ -606,6 +606,80 @@ void Report(uint32_t pairs) {
 }
 }  // namespace fxpass
 
+// --- Clock reads inside the eye passes ([debug] clock_probe; local, 2026-12-18) ---------------------------------------
+// Both eyes are drawn from one game frame with the frame time held for the right pass (vrcam right_dt_ms), but code
+// that reads the clock itself while drawing (QueryPerformanceCounter, GetTickCount, timeGetTime) would still see the
+// right pass ~10 ms later than the left: an animation driven that way moves between the eyes. While a pass runs, each
+// such call from D2R.exe is counted by its return address and eye; the callers are logged every 10 s.
+namespace clockprobe {
+std::atomic<bool> on{false}, hooked{false};
+std::atomic<int> pass{-1};
+uintptr_t base = 0, end = 0;
+std::mutex mx;
+std::unordered_map<uint64_t, std::array<uint64_t, 2>> calls;   // rva * 4 + kind -> calls by eye
+uint64_t passes[2] = {};
+ULONGLONG toldAt = 0;
+const char* const Kinds[4] = {"QueryPerformanceCounter", "GetTickCount64", "GetTickCount", "timeGetTime"};
+using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*); using Tick64Fn = ULONGLONG(WINAPI*)(); using TickFn = DWORD(WINAPI*)();
+QpcFn origQpc = nullptr; Tick64Fn origTick64 = nullptr; TickFn origTick = nullptr, origTime = nullptr;
+thread_local bool t_in = false;
+void Note(void* ret, int kind) {
+    const int e = pass.load(std::memory_order_relaxed);
+    if (e < 0 || t_in) return;
+    const uintptr_t r = reinterpret_cast<uintptr_t>(ret);
+    if (r < base || r >= end) return;
+    t_in = true;
+    { std::lock_guard lock(mx); ++calls[uint64_t(r - base) * 4 + kind][e & 1]; }
+    t_in = false;
+}
+BOOL WINAPI HQpc(LARGE_INTEGER* x) { Note(__builtin_return_address(0), 0); return origQpc(x); }
+ULONGLONG WINAPI HTick64() { Note(__builtin_return_address(0), 1); return origTick64(); }
+DWORD WINAPI HTick() { Note(__builtin_return_address(0), 2); return origTick(); }
+DWORD WINAPI HTime() { Note(__builtin_return_address(0), 3); return origTime(); }
+void Install() {
+    if (hooked.exchange(true)) return;
+    auto* exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    const auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(exe + dos->e_lfanew);
+    base = reinterpret_cast<uintptr_t>(exe); end = base + nt->OptionalHeader.SizeOfImage;
+    int ok = 0;
+    const auto hook = [&](const wchar_t* dll, const char* name, void* detour, void** orig) {
+        HMODULE m = GetModuleHandleW(dll); if (!m) return;
+        void* f = reinterpret_cast<void*>(GetProcAddress(m, name)); if (!f) return;
+        if (MH_CreateHook(f, detour, orig) == MH_OK && MH_EnableHook(f) == MH_OK) ++ok;
+    };
+    hook(L"kernel32.dll", "QueryPerformanceCounter", reinterpret_cast<void*>(&HQpc), reinterpret_cast<void**>(&origQpc));
+    hook(L"kernel32.dll", "GetTickCount64", reinterpret_cast<void*>(&HTick64), reinterpret_cast<void**>(&origTick64));
+    hook(L"kernel32.dll", "GetTickCount", reinterpret_cast<void*>(&HTick), reinterpret_cast<void**>(&origTick));
+    hook(L"winmm.dll", "timeGetTime", reinterpret_cast<void*>(&HTime), reinterpret_cast<void**>(&origTime));
+    char line[200]; std::snprintf(line, sizeof line, "Frame clock probe: on ([debug] clock_probe=1) - %d of 4 clock functions watched; D2R.exe's calls inside the eye passes are logged every 10 s", ok); Say(line);
+}
+void Report() {
+    std::vector<std::pair<uint64_t, std::pair<uint64_t, std::array<uint64_t, 2>>>> v;
+    uint64_t p[2];
+    { std::lock_guard lock(mx); for (const auto& [k, c] : calls) v.push_back({c[0] + c[1], {k, c}}); calls.clear(); p[0] = passes[0]; p[1] = passes[1]; passes[0] = passes[1] = 0; }
+    char line[260];
+    std::snprintf(line, sizeof line, "Frame clock probe: 10 s - %llu left passes, %llu right; %zu call sites in D2R.exe read the clock inside a pass%s",
+                  (unsigned long long)p[0], (unsigned long long)p[1], v.size(), v.empty() ? " (none: animations follow the held frame time alone)" : "; by calls:");
+    Say(line);
+    std::sort(v.rbegin(), v.rend());
+    int shown = 0;
+    for (const auto& [n, kc] : v) {
+        if (++shown > 15) break;
+        const auto& [k, c] = kc;
+        std::snprintf(line, sizeof line, "Frame clock probe: D2R.exe+0x%llx %s | left %llu (%.2f a pass) | right %llu (%.2f a pass)", (unsigned long long)(k / 4), Kinds[k % 4],
+                      (unsigned long long)c[0], p[0] ? double(c[0]) / p[0] : 0, (unsigned long long)c[1], p[1] ? double(c[1]) / p[1] : 0);
+        Say(line);
+    }
+}
+void Pass(int eye) {
+    if (!on.load(std::memory_order_relaxed)) { pass.store(-1); return; }
+    const int was = pass.exchange(eye);
+    if (eye >= 0) { std::lock_guard lock(mx); ++passes[eye & 1]; }
+    if (eye < 0 && was == 1) { const ULONGLONG now = GetTickCount64(); if (now - toldAt >= 10000) { toldAt = now; Report(); } }
+}
+}  // namespace clockprobe
+
 bool Setup(ID3D12GraphicsCommandList* list) {
     if (ready.load()) return true;
     if (failed.load()) return false;
@@ -1033,6 +1107,7 @@ void Register(void (*log)(const char*)) {
         });
     });
     // The settings may have been read before there was a log to say so.
+    if (clockprobe::on.load()) Say("Frame clock probe: on ([debug] clock_probe=1); D2R.exe's clock reads inside the eye passes logged every 10 s");
     if (steps::wanted.load()) Say(steps::dump.load() ? "Frame task GPU steps: on ([debug] task_gpu_steps=1), shaders to logs\\shaders" : "Frame task GPU steps: on ([debug] task_gpu_steps=1)");
 }
 void Request(unsigned request, unsigned pairs) {
@@ -1052,6 +1127,10 @@ void Request(unsigned request, unsigned pairs) {
     active = true;
     char line[160]; std::snprintf(line, sizeof line, "Frame task GPU: capture of %u pairs asked ([debug] task_gpu=%u); the render task hooks must be in ([debug] draw_sampler)", remaining, request);
     Say(line);
+}
+void ConfigureClockProbe(bool on) {
+    if (on) clockprobe::Install();
+    if (clockprobe::on.exchange(on) != on && !on) Say("Frame clock probe: off");
 }
 void SetSteps(bool on, bool dumpShaders) {
     if (steps::wanted.exchange(on) != on) Say(on ? "Frame task GPU steps: on ([debug] task_gpu_steps=1) - each capture also times the steps inside the lists" : "Frame task GPU steps: off");
@@ -1100,6 +1179,7 @@ void ModSubmitted(uint32_t slot) noexcept {
 void FrameMark(int kind) noexcept { if (active.load(std::memory_order_relaxed) && kind >= 4 && kind < timeline::MarkKinds) timeline::AddMark(kind); }
 void TaskLeave() noexcept { timeline::Leave(); t_task = -1; t_tagged = nullptr; t_taskList = nullptr; t_taskBit = 0; }
 void SetEye(int eye) noexcept {
+    clockprobe::Pass(eye);
     if (active.load(std::memory_order_relaxed)) { const int was = eyeNow.load(std::memory_order_relaxed); if (eye >= 0) timeline::AddMark(eye * 2); else if (was >= 0) timeline::AddMark(was * 2 + 1); }
     if (eye >= 0) { lastEye.store(eye, std::memory_order_relaxed); if (active.load(std::memory_order_relaxed)) carry::EndPass(); }
     eyeNow.store(eye, std::memory_order_relaxed);
