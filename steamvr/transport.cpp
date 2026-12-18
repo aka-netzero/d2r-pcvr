@@ -24,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <condition_variable>
 #include <vector>
 #include "afr_eye_shared.h"
 #include "d2r_vr_shared.h"
@@ -221,7 +222,119 @@ constexpr float kRadToDeg=57.295779513f;
 #define DECLARE(name) PFN_xr##name p##name=nullptr;
 XR_FUNCTIONS(DECLARE)
 #undef DECLARE
-PFN_xrEnumerateBoundSourcesForAction pEnumerateBoundSourcesForAction=nullptr;   // optional (LogHapticOutputs)
+PFN_xrEnumerateBoundSourcesForAction pEnumerateBoundSourcesForAction=nullptr;
+// --- [render] async_submit (local, 2026-12-18) ----------------------------------------------------------------------
+// xrEndFrame (1.5-2.5 ms a pair: SteamVR copies and composes the layers) on its own thread, so the game's next update
+// runs meanwhile. The calls keep their order: every OpenXR call that touches the frame loop, a swapchain or the
+// session (wrapped below, at load) first waits for a submit still in flight - so the next xrWaitFrame never starts
+// before this xrEndFrame is done. The layers are copied for the thread. Any failure, or a layer it cannot copy,
+// and the frame goes the old way; a failed submit turns it off for the session.
+namespace asyncsubmit {
+std::atomic<bool> wanted{false};
+std::atomic<bool> broken{false};
+std::mutex mx;std::condition_variable cv;
+bool pending=false,quit=false;
+std::thread* worker=nullptr;   // never destroyed: a joinable std::thread destroyed at exit ends the process
+XrSession sess=XR_NULL_HANDLE;XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+std::array<XrCompositionLayerProjection,4> projs{};std::array<std::array<XrCompositionLayerProjectionView,2>,4> views{};
+std::array<XrCompositionLayerQuad,64> quads{};std::array<XrCompositionLayerCylinderKHR,16> cyls{};
+std::array<const XrCompositionLayerBaseHeader*,64> layers{};
+std::atomic<int> lastResult{0};std::atomic<bool> failedSince{false};
+double sumMs=0,mostMs=0;uint32_t frames=0;ULONGLONG reportAt=0;
+PFN_xrEndFrame rEndFrame=nullptr;PFN_xrWaitFrame rWaitFrame=nullptr;PFN_xrBeginFrame rBeginFrame=nullptr;
+PFN_xrAcquireSwapchainImage rAcquire=nullptr;PFN_xrWaitSwapchainImage rWaitImage=nullptr;PFN_xrReleaseSwapchainImage rRelease=nullptr;
+PFN_xrDestroySwapchain rDestroySwapchain=nullptr;PFN_xrEndSession rEndSession=nullptr;PFN_xrDestroySession rDestroySession=nullptr;
+PFN_xrDestroySpace rDestroySpace=nullptr;PFN_xrCreateSwapchain rCreateSwapchain=nullptr;
+void (*say)(const char*)=nullptr;
+void Join() {
+    std::unique_lock lock(mx);
+    if(!pending)return;
+    if(!cv.wait_for(lock,std::chrono::seconds(2),[]{return !pending;})) {
+        if(say)say("Frame async submit: xrEndFrame has run for 2 s on its thread - still waiting for it");
+        cv.wait(lock,[]{return !pending;});
+    }
+}
+void Run() {
+    for(;;) {
+        std::unique_lock lock(mx);
+        cv.wait(lock,[]{return pending||quit;});
+        if(quit&&!pending)return;
+        lock.unlock();
+        const auto t0=std::chrono::steady_clock::now();
+        const XrResult r=rEndFrame(sess,&info);
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+        lastResult.store(int(r));
+        if(XR_FAILED(r)) {
+            failedSince.store(true);broken.store(true);
+            if(say){char line[160];std::snprintf(line,sizeof line,"Frame async submit: xrEndFrame failed (%d) on its thread - submits go the old way from now on",int(r));say(line);}
+        }
+        lock.lock();
+        sumMs+=ms;mostMs=std::max(mostMs,ms);++frames;
+        if(const auto now=GetTickCount64();now>=reportAt) {
+            if(reportAt&&frames&&say){char line[200];std::snprintf(line,sizeof line,"Frame async submit: ten seconds: %u xrEndFrame on its own thread, %.2f ms each (longest %.2f), off the game's thread",frames,sumMs/frames,mostMs);say(line);}
+            sumMs=mostMs=0;frames=0;reportAt=now+10000;
+        }
+        pending=false;
+        lock.unlock();cv.notify_all();
+    }
+}
+// The frame's layers copied for the thread; false: something it does not copy (the frame goes the old way).
+bool Copy(const XrFrameEndInfo& ei) {
+    if(ei.next||ei.layerCount>layers.size())return false;
+    size_t np=0,nq=0,nc=0;
+    for(uint32_t i=0;i<ei.layerCount;++i) {
+        const auto* h=ei.layers[i];
+        if(!h||h->next)return false;
+        switch(h->type) {
+        case XR_TYPE_COMPOSITION_LAYER_PROJECTION: {
+            if(np>=projs.size())return false;
+            const auto& src=*reinterpret_cast<const XrCompositionLayerProjection*>(h);
+            if(src.viewCount>2||!src.views)return false;
+            auto& dst=projs[np];dst=src;
+            for(uint32_t v=0;v<src.viewCount;++v){if(src.views[v].next)return false;views[np][v]=src.views[v];}
+            dst.views=views[np].data();layers[i]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&dst);++np;break;}
+        case XR_TYPE_COMPOSITION_LAYER_QUAD:
+            if(nq>=quads.size())return false;
+            quads[nq]=*reinterpret_cast<const XrCompositionLayerQuad*>(h);layers[i]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[nq]);++nq;break;
+        case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+            if(nc>=cyls.size())return false;
+            cyls[nc]=*reinterpret_cast<const XrCompositionLayerCylinderKHR*>(h);layers[i]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cyls[nc]);++nc;break;
+        default:return false;
+        }
+    }
+    info=ei;info.layers=ei.layerCount?layers.data():nullptr;
+    return true;
+}
+// True: sent to the thread (XR_SUCCESS stands for it until it reports). False: the caller ends the frame itself.
+bool Post(XrSession s,const XrFrameEndInfo& ei) {
+    if(!wanted.load()||broken.load()||!rEndFrame)return false;
+    Join();
+    std::lock_guard lock(mx);
+    if(!Copy(ei))return false;
+    if(!worker){quit=false;worker=new std::thread(Run);}
+    sess=s;pending=true;
+    cv.notify_all();
+    return true;
+}
+void Stop() {
+    Join();
+    {std::lock_guard lock(mx);quit=true;}
+    cv.notify_all();
+    if(worker){worker->join();delete worker;worker=nullptr;}
+}
+XRAPI_ATTR XrResult XRAPI_CALL WaitFrame(XrSession s,const XrFrameWaitInfo* i,XrFrameState* f){Join();return rWaitFrame(s,i,f);}
+XRAPI_ATTR XrResult XRAPI_CALL BeginFrame(XrSession s,const XrFrameBeginInfo* i){Join();return rBeginFrame(s,i);}
+XRAPI_ATTR XrResult XRAPI_CALL EndFrame(XrSession s,const XrFrameEndInfo* i){Join();return rEndFrame(s,i);}
+XRAPI_ATTR XrResult XRAPI_CALL Acquire(XrSwapchain c,const XrSwapchainImageAcquireInfo* i,uint32_t* x){Join();return rAcquire(c,i,x);}
+XRAPI_ATTR XrResult XRAPI_CALL WaitImage(XrSwapchain c,const XrSwapchainImageWaitInfo* i){Join();return rWaitImage(c,i);}
+XRAPI_ATTR XrResult XRAPI_CALL Release(XrSwapchain c,const XrSwapchainImageReleaseInfo* i){Join();return rRelease(c,i);}
+XRAPI_ATTR XrResult XRAPI_CALL DestroySwapchain(XrSwapchain c){Join();return rDestroySwapchain(c);}
+XRAPI_ATTR XrResult XRAPI_CALL CreateSwapchain(XrSession s,const XrSwapchainCreateInfo* i,XrSwapchain* c){Join();return rCreateSwapchain(s,i,c);}
+XRAPI_ATTR XrResult XRAPI_CALL EndSession(XrSession s){Join();return rEndSession(s);}
+XRAPI_ATTR XrResult XRAPI_CALL DestroySession(XrSession s){Stop();return rDestroySession(s);}
+XRAPI_ATTR XrResult XRAPI_CALL DestroySpace(XrSpace sp){Join();return rDestroySpace(sp);}
+}  // namespace asyncsubmit
+   // optional (LogHapticOutputs)
 PFN_xrGetInstanceProcAddr getProc=nullptr;
 HMODULE loader=nullptr;
 bool wineOpenXR=false;
@@ -2148,6 +2261,17 @@ bool LoadFunctions() {
 #define LOAD(name) if(!Check(getProc(instance,"xr" #name,reinterpret_cast<PFN_xrVoidFunction*>(&p##name)),"load " #name)) return false;
     XR_FUNCTIONS(LOAD)
 #undef LOAD
+    {   // [render] async_submit: the calls that must not overlap a submit in flight wait for it (asyncsubmit above)
+        namespace a=asyncsubmit;   // (alias)
+        a::say=nullptr;
+        a::rEndFrame=pEndFrame;pEndFrame=&a::EndFrame;a::rWaitFrame=pWaitFrame;pWaitFrame=&a::WaitFrame;
+        a::rBeginFrame=pBeginFrame;pBeginFrame=&a::BeginFrame;a::rAcquire=pAcquireSwapchainImage;pAcquireSwapchainImage=&a::Acquire;
+        a::rWaitImage=pWaitSwapchainImage;pWaitSwapchainImage=&a::WaitImage;a::rRelease=pReleaseSwapchainImage;pReleaseSwapchainImage=&a::Release;
+        a::rDestroySwapchain=pDestroySwapchain;pDestroySwapchain=&a::DestroySwapchain;a::rCreateSwapchain=pCreateSwapchain;pCreateSwapchain=&a::CreateSwapchain;
+        a::rEndSession=pEndSession;pEndSession=&a::EndSession;a::rDestroySession=pDestroySession;pDestroySession=&a::DestroySession;
+        a::rDestroySpace=pDestroySpace;pDestroySpace=&a::DestroySpace;
+        a::say=+[](const char* line){Say(line);};
+    }
     // Only the log's haptic binding report uses it (LogHapticOutputs): a runtime without it still starts.
     if(XR_FAILED(getProc(instance,"xrEnumerateBoundSourcesForAction",reinterpret_cast<PFN_xrVoidFunction*>(&pEnumerateBoundSourcesForAction))))
         pEnumerateBoundSourcesForAction=nullptr;
@@ -10696,6 +10820,8 @@ void ConfigureSlowFrameLog(bool on) {
 void ConfigureSymmetricProjection(bool on) {symmetricProjection.store(on);}
 void QueuePlayerNotice(const char* text){std::lock_guard lock(pendingNoticeMutex);pendingNotice=text?text:"";}
 std::atomic<bool> steadyPlaces{true};
+std::atomic<bool> asyncSubmitWanted{false};
+void ConfigureAsyncSubmit(bool on){asyncSubmitWanted.store(on);}
 void ConfigureSteadyPlaces(bool on) {
     if(steadyPlaces.exchange(on)!=on)Say(on?"Frame layers: steady places on ([render] steady_places=1)"
                                            :"Frame layers: steady places off ([render] steady_places=0) - the layers are placed as before (SteamVR may flash as panels come and go)");
@@ -11719,7 +11845,11 @@ void EndPair() {
         }
     }
     ei.layerCount=count;ei.layers=count?layers.data():nullptr;
-    const double start=Milliseconds();const auto submitted=pEndFrame(session,&ei);Check(submitted,"end frame");
+    const double start=Milliseconds();
+    // [render] async_submit: on its own thread when it can be (frame generation's bridge: never - late_wait.h).
+    if(asyncsubmit::failedSince.exchange(false))placesKeptCount=0;   // the last one failed there: SteamVR kept none of its places
+    asyncsubmit::wanted.store(asyncSubmitWanted.load()&&frameGenWanted.load()<100);
+    const auto submitted=asyncsubmit::Post(session,ei)?XR_SUCCESS:pEndFrame(session,&ei);Check(submitted,"end frame");
     lastEndAtMs=Milliseconds();
     if(XR_SUCCEEDED(submitted)) {
         static uint32_t remade=0,most=0,standInsMost=0;static ULONGLONG reportAt=0;
