@@ -29,6 +29,26 @@ inline uint8_t FixedRate(uint32_t x,uint32_t y,uint32_t tile,float vx,float vy,
     const float dy=std::max({top-centerY,centerY-(top+tile),0.f})/(vh*.5f);
     return dx*dx+dy*dy<=radius*radius?0:coarse;
 }
+// Local (2026-12-18), [render] unseen_rate: the part of an eye's picture the headset never shows. With
+// symmetric_projection each eye is drawn for a centred frustum that encloses both eyes' recommended ones, so a
+// band on one side and one at the top or bottom of every eye's picture is drawn and never seen (about 27% on a
+// Steam Frame). Visible: the recommended frustum in the drawn viewport's UV (0..1, y down), widened by `margin`
+// (tangent units) for SteamVR's reprojection. A tile wholly outside it is unseen.
+struct Visible {float x0=0,y0=0,x1=1,y1=1;};
+// Drawn and recommended frusta as tangents (left, right, down, up; left and down negative).
+inline Visible VisibleOf(float l,float r,float d,float u,float rl,float rr,float rd,float ru,float margin) {
+    if(!(r>l)||!(u>d)||!std::isfinite(l+r+d+u+rl+rr+rd+ru+margin))return {};
+    const auto x=[&](float t){return std::clamp((t-l)/(r-l),0.f,1.f);};
+    const auto y=[&](float t){return std::clamp((u-t)/(u-d),0.f,1.f);};
+    return {x(rl-margin),y(ru+margin),x(rr+margin),y(rd-margin)};
+}
+inline bool Unseen(uint32_t x,uint32_t y,uint32_t tile,float vx,float vy,float vw,float vh,const Visible& v) {
+    if(!tile||vw<=0||vh<=0)return false;
+    const float left=(float(x*tile)-vx)/vw,right=(float(x*tile+tile)-vx)/vw;
+    const float top=(float(y*tile)-vy)/vh,bottom=(float(y*tile+tile)-vy)/vh;
+    if(right<=0||left>=1||bottom<=0||top>=1)return false;   // outside the viewport: nothing is drawn there
+    return right<=v.x0||left>=v.x1||bottom<=v.y0||top>=v.y1;
+}
 // VR Settings strength levels: Low, Medium, High, Maximum. Medium matches the
 // original foveation_inner / gaze_foveation_inner defaults at 2x2. A peripheral
 // rate of 4 falls back to 2x2 on devices without additional shading rates.

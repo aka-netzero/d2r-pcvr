@@ -64,5 +64,7 @@ uint64_t UiTexture(uint32_t& width,uint32_t& height,int32_t crop[4]);
 // eye. TakenInterface: this eye pass's copy, as UiTexture's, if it was taken
 // out; 0 if the interface is still in the picture.
 void TakeInterface(bool on);
+// Local: the interface's own layer (or the map's target), by resource handle.
+bool IsInterface(uint64_t resource);
 uint64_t TakenInterface(uint32_t& width,uint32_t& height);
 }
