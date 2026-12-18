@@ -6,6 +6,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <tuple>
+#include <array>
 #include <shared_mutex>
 #include <new>
 #include <map>
@@ -26,7 +28,8 @@ using namespace reshade::api;
 
 constexpr uint32_t Slots = 4096;        // lists in flight: two timestamps each
 constexpr uint32_t Lag = 8;             // pairs before a list's timestamps are read
-constexpr int MaxTasks = 32;
+constexpr int MaxTasks = 40;
+constexpr int ModFirst = 32;         // the mod's own lists on the game's queue (ModBegin): eye copy, interface, map, panels
 constexpr int OutsideTasks = 30;     // a list recorded during an eye pass, but not inside one of the game's render tasks
 constexpr int BetweenPasses = 31;    // a list recorded outside both eye passes: counted under the eye that went last
 
@@ -70,7 +73,7 @@ const uint64_t* stamps = nullptr;       // the readback buffer, mapped for good
 double msPerTick = 0;
 std::atomic<bool> ready{false}, failed{false};
 
-struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; std::atomic<int8_t> queue{-1}; ID3D12GraphicsCommandList* list = nullptr; };
+struct SlotInfo { std::atomic<uint32_t> state{0}; uint32_t pair = 0; int8_t task = -1; int8_t eye = -1; std::atomic<int8_t> queue{-1}; ID3D12GraphicsCommandList* list = nullptr; int64_t submit = 0; };   // submit: QPC at ExecuteCommandLists
 // Every timed span by the queue it ran on (direct 0, compute 2), for how busy the GPU really was: [queue] start, end ticks.
 std::vector<std::pair<uint64_t, uint64_t>> spans[3];
 SlotInfo info[Slots];                   // state: 0 free, 1 started, 2 closed (resolve recorded)
@@ -300,6 +303,190 @@ void Report(uint32_t pairs) {
     }
 }
 }  // namespace steps
+
+// --- The pair's timeline ([debug] task_gpu; local, 2026-12-18) --------------------------------------------------------
+// Where the whole pair's time goes, not only the game's lists: each timed list's GPU span and the CPU time it was
+// handed to the queue (QPC at ExecuteCommandLists, put on the GPU's clock with the queue's clock calibration), the
+// mod's own lists on the same queue (ModBegin: the eye copies and what goes over them, the interface and map copies,
+// the panels), and on the CPU the eye passes, each render task (any thread) and the OpenXR frame calls. Every gap on
+// the direct queue is split into: the GPU idle because the next list was not yet submitted (the CPU is late), and the
+// GPU not running work it already had (SteamVR or another process on the GPU, a fence wait). Pairs are cut at the GPU
+// start of each pair's first game list; offsets are ms from there.
+constexpr int ModKinds = 4;
+const char* const ModNames[ModKinds] = {"mod: eye copy + overlays", "mod: interface copy", "mod: map copy", "mod: panel uploads"};
+namespace timeline {
+struct Rec { uint32_t pair; int8_t eye, task, queue; uint64_t a, b; int64_t submit; };
+struct Mark { uint32_t pair; int kind; int64_t qpc; };
+struct CpuSpan { int64_t first = 0, last = 0; double busy = 0; };
+const char* const MarkNames[] = {"CPU left eye pass begins", "CPU left eye pass ends", "CPU right eye pass begins", "CPU right eye pass ends",
+                                 "CPU xrWaitFrame called", "CPU xrWaitFrame returned", "CPU frame handed to OpenXR (xrEndFrame)"};
+constexpr int MarkKinds = 7;
+std::mutex mx;
+std::vector<Rec> recs;
+std::vector<Mark> marks;
+std::map<std::tuple<uint32_t, int, int>, CpuSpan> cpu;   // (pair, eye, task) -> its CPU span and busy time (QPC ticks, ms)
+std::map<int, std::unordered_set<uint32_t>> threadsOf;   // task -> the threads it ran on
+int64_t calCpu[2] = {}; uint64_t calGpu[2] = {}; uint32_t calN = 0;
+thread_local int64_t t_at = 0; thread_local int t_task2 = -2, t_eye2 = -1; thread_local uint32_t t_pair2 = 0;
+double QpcHz() { static const double f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return double(x.QuadPart); }(); return f; }
+int64_t Qpc() { LARGE_INTEGER x; QueryPerformanceCounter(&x); return x.QuadPart; }
+void Reset() { std::lock_guard lock(mx); recs.clear(); marks.clear(); cpu.clear(); threadsOf.clear(); calN = 0; }
+void Calibrate(ID3D12CommandQueue* q) {
+    UINT64 g = 0, c = 0;
+    if (!q || FAILED(q->GetClockCalibration(&g, &c)) || !g) return;
+    std::lock_guard lock(mx);
+    if (!calN) { calGpu[0] = g; calCpu[0] = int64_t(c); }
+    calGpu[1] = g; calCpu[1] = int64_t(c); ++calN;
+}
+// QPC -> GPU ticks (double); the slope from the two calibrations when they are far enough apart, else the nominal rates.
+double GpuOf(int64_t qpc) {
+    if (!calN || !qpc || msPerTick <= 0) return 0;
+    const double nominal = (1000.0 / msPerTick) / QpcHz();
+    const double span = double(calCpu[1] - calCpu[0]);
+    const double slope = span > QpcHz() ? double(calGpu[1] - calGpu[0]) / span : nominal;
+    return double(calGpu[0]) + double(qpc - calCpu[0]) * slope;
+}
+void AddMark(int kind) { const int64_t t = Qpc(); std::lock_guard lock(mx); marks.push_back({pairNow.load(std::memory_order_relaxed), kind, t}); }
+void Leave() {
+    if (t_task2 == -2) return;
+    const int64_t now = Qpc();
+    if (now > t_at) {
+        std::lock_guard lock(mx);
+        auto& s = cpu[{t_pair2, t_eye2, t_task2}];
+        if (!s.first || t_at < s.first) s.first = t_at;
+        if (now > s.last) s.last = now;
+        s.busy += double(now - t_at) * 1000.0 / QpcHz();
+        threadsOf[t_task2].insert(GetCurrentThreadId());
+    }
+    t_task2 = -2;
+}
+void Enter(int task, int eye, uint32_t pair) { Leave(); if (eye < 0 || task < 0) return;  /* between tasks: not a task's time */ t_task2 = task; t_eye2 = eye; t_pair2 = pair; t_at = Qpc(); }
+
+std::string KeyName(int eye, int task) {
+    const char* n = task >= 0 && task < MaxTasks && names[task][0] ? names[task] : task < 0 ? "(eye pass, outside the render tasks)" : "?";
+    return std::string(eye == 1 ? "R " : "L ") + n;
+}
+void Report() {
+    std::lock_guard lock(mx);
+    char line[400];
+    if (recs.empty() || !calN || msPerTick <= 0) { Say("Frame timeline: nothing to lay out (no timed lists or no clock calibration)"); return; }
+    // Each pair's GPU start: its first game list on the direct queue.
+    std::map<uint32_t, uint64_t> start;
+    for (const auto& r : recs) if (r.queue == 0 && r.task < ModFirst) { auto& s = start[r.pair]; if (!s || r.a < s) s = r.a; }
+    std::vector<uint64_t> bounds; for (const auto& [p, s] : start) bounds.push_back(s);
+    std::sort(bounds.begin(), bounds.end());
+    if (bounds.size() < 3) { Say("Frame timeline: too few pairs"); return; }
+    const double pairs = double(bounds.size() - 1);
+    const auto ms = [](double ticks) { return ticks * msPerTick; };
+    const auto index = [&](double t) -> int { if (t < double(bounds.front()) || t >= double(bounds.back())) return -1; return int(std::upper_bound(bounds.begin(), bounds.end(), uint64_t(t)) - bounds.begin()) - 1; };
+    std::snprintf(line, sizeof line, "Frame timeline: %.0f pairs, a pair every %.2f ms on the GPU; CPU and GPU clocks matched %u times. Offsets: ms from the GPU start of the pair's first game list",
+                  pairs, ms(double(bounds.back() - bounds.front())) / pairs, calN);
+    Say(line);
+    // The GPU lane: each (eye, task)'s first start, last end, busy time and how long its lists waited in the queue.
+    struct Agg { double first = 0, last = 0, busy = 0, queued = 0; uint32_t n = 0, nq = 0; };
+    std::map<int, Agg> lane;
+    {
+        std::map<std::pair<int, int>, std::array<double, 3>> per;   // (pair index, key) -> first, last, busy (ticks from the pair start)
+        for (const auto& r : recs) {
+            if (r.queue != 0 && r.queue != 2) continue;
+            const int i = index(double(r.a)); if (i < 0) continue;
+            const int key = r.eye * 64 + r.task;
+            const double a = double(r.a - bounds[i]), b = double(r.b - bounds[i]);
+            auto it = per.find({i, key});
+            if (it == per.end()) per[{i, key}] = {a, b, b - a}; else { auto& v = it->second; v[0] = std::min(v[0], a); v[1] = std::max(v[1], b); v[2] += b - a; }
+            if (r.submit) { const double sub = GpuOf(r.submit); if (sub > 0 && double(r.a) >= sub) { auto& g = lane[key]; g.queued += ms(double(r.a) - sub); ++g.nq; } }
+        }
+        for (const auto& [k, v] : per) { auto& g = lane[k.second]; g.first += ms(v[0]); g.last += ms(v[1]); g.busy += ms(v[2]); ++g.n; }
+    }
+    std::vector<std::pair<double, int>> order;
+    for (const auto& [k, g] : lane) if (g.n) order.emplace_back(g.first / g.n, k);
+    std::sort(order.begin(), order.end());
+    Say("Frame timeline GPU: from..to ms (mean, in the pairs it ran) | busy ms a pair | in how many pairs | waited in the queue ms (mean a list) | eye and task");
+    for (const auto& [f, k] : order) {
+        const auto& g = lane[k];
+        std::snprintf(line, sizeof line, "Frame timeline GPU: %+7.2f..%+7.2f | %6.3f | %5.1f%% | %6.2f | %s", f, g.last / g.n, g.busy / pairs, 100.0 * g.n / pairs,
+                      g.nq ? g.queued / g.nq : -1.0, KeyName(k / 64, k % 64).c_str());
+        Say(line);
+    }
+    // The gaps on the direct queue (game and mod lists together), each split into starved (the next list was not
+    // submitted yet) and other (it was, and the GPU did something else or waited on a fence).
+    {
+        std::vector<const Rec*> q0; for (const auto& r : recs) if (r.queue == 0) q0.push_back(&r);
+        std::sort(q0.begin(), q0.end(), [](const Rec* x, const Rec* y) { return x->a < y->a; });
+        struct Gap { double n = 0, ms = 0, starved = 0, other = 0, unknown = 0; };
+        std::map<std::pair<int, int>, Gap> gaps; Gap all;
+        double game = 0, mod = 0;
+        uint64_t end = 0; int endKey = -1;
+        for (const Rec* r : q0) {
+            const bool in = index(double(r->a)) >= 0;
+            const int key = r->eye * 64 + r->task;
+            if (in) {
+                const uint64_t a = std::max(r->a, end);
+                if (r->b > a) (r->task >= ModFirst ? mod : game) += ms(double(r->b - a));
+                if (end && r->a > end && ms(double(r->a - end)) > 0.02) {
+                    const double gap = ms(double(r->a - end));
+                    Gap& g = gaps[{endKey, key}];
+                    g.n += 1; g.ms += gap; all.n += 1; all.ms += gap;
+                    const double sub = r->submit ? GpuOf(r->submit) : 0;
+                    if (sub > 0) { const double starved = std::clamp(ms(sub - double(end)), 0.0, gap); g.starved += starved; g.other += gap - starved; all.starved += starved; all.other += gap - starved; }
+                    else { g.unknown += gap; all.unknown += gap; }
+                }
+            }
+            if (r->b > end) { end = r->b; endKey = key; }
+        }
+        std::snprintf(line, sizeof line, "Frame timeline: a pair on the GPU's direct queue, ms: the game's lists %.2f | the mod's lists %.2f | idle, the next list not yet submitted (CPU late) %.2f | the next list waiting while the GPU ran other work or waited on a fence (SteamVR, other processes) %.2f | not known %.2f | gaps %.1f",
+                      game / pairs, mod / pairs, all.starved / pairs, all.other / pairs, all.unknown / pairs, all.n / pairs);
+        Say(line);
+        std::vector<std::pair<double, std::pair<int, int>>> big;
+        for (const auto& [k, g] : gaps) big.emplace_back(g.ms, k);
+        std::sort(big.rbegin(), big.rend());
+        Say("Frame timeline gap: ms a pair | of it CPU late | of it other work | how many a pair | after -> before");
+        int shown = 0;
+        for (const auto& [m, k] : big) {
+            if (++shown > 16 || m / pairs < 0.03) break;
+            const Gap& g = gaps[k];
+            std::snprintf(line, sizeof line, "Frame timeline gap: %6.2f | %6.2f | %6.2f | %4.2f | %s -> %s", g.ms / pairs, g.starved / pairs, g.other / pairs, g.n / pairs,
+                          k.first < 0 ? "(start)" : KeyName(k.first / 64, k.first % 64).c_str(), KeyName(k.second / 64, k.second % 64).c_str());
+            Say(line);
+        }
+    }
+    // The CPU lane on the same clock: each pair's marks and render tasks, from that pair's GPU start (negative: before
+    // the GPU began the pair's work).
+    {
+        double sum[MarkKinds] = {}; uint32_t n[MarkKinds] = {};
+        for (const auto& m : marks) {
+            const auto it = start.find(m.pair); if (it == start.end() || m.kind < 0 || m.kind >= MarkKinds) continue;
+            const double t = GpuOf(m.qpc); if (t <= 0) continue;
+            const double off = ms(t - double(it->second));
+            if (std::abs(off) > 200) continue;
+            sum[m.kind] += off; ++n[m.kind];
+        }
+        Say("Frame timeline CPU: at ms (mean) | what");
+        for (int k = 0; k < MarkKinds; ++k) if (n[k]) { std::snprintf(line, sizeof line, "Frame timeline CPU: %+7.2f | %s (%u)", sum[k] / n[k], MarkNames[k], n[k]); Say(line); }
+        struct C { double first = 0, last = 0, busy = 0; uint32_t n = 0; };
+        std::map<int, C> tasks;
+        for (const auto& [k, s] : cpu) {
+            const auto it = start.find(std::get<0>(k)); if (it == start.end()) continue;
+            const double a = GpuOf(s.first), b = GpuOf(s.last); if (a <= 0) continue;
+            const double fa = ms(a - double(it->second)), fb = ms(b - double(it->second));
+            if (std::abs(fa) > 200) continue;
+            auto& c = tasks[std::get<1>(k) * 64 + (std::get<2>(k) < 0 ? OutsideTasks : std::get<2>(k))];
+            c.first += fa; c.last += fb; c.busy += s.busy; ++c.n;
+        }
+        std::vector<std::pair<double, int>> o2;
+        for (const auto& [k, c] : tasks) o2.emplace_back(c.first / c.n, k);
+        std::sort(o2.begin(), o2.end());
+        Say("Frame timeline CPU: from..to ms (mean) | busy ms a pair (all threads) | threads seen | eye and render task");
+        for (const auto& [f, k] : o2) {
+            const auto& c = tasks[k];
+            const auto th = threadsOf.find(k % 64 == OutsideTasks ? -1 : k % 64);
+            std::snprintf(line, sizeof line, "Frame timeline CPU: %+7.2f..%+7.2f | %6.3f | %zu | %s", f, c.last / c.n, c.busy / pairs, th == threadsOf.end() ? size_t(0) : th->second.size(),
+                          KeyName(k / 64, k % 64 == OutsideTasks ? -1 : k % 64).c_str());
+            Say(line);
+        }
+    }
+}
+}  // namespace timeline
 
 bool Setup(ID3D12GraphicsCommandList* list) {
     if (ready.load()) return true;
@@ -581,8 +768,11 @@ void OnExecute(command_queue* q, command_list* cl) {
     uint32_t slot = UINT32_MAX;
     { std::lock_guard lock(listMutex); auto it = closedTagged.find(list); if (it != closedTagged.end()) { slot = it->second; closedTagged.erase(it); } }
     if (slot == UINT32_MAX) return;
-    ++nExecTagged;
-    const uint32_t t = uint32_t(reinterpret_cast<ID3D12CommandQueue*>(q->get_native())->GetDesc().Type);
+    const uint32_t tagged = ++nExecTagged;
+    info[slot].submit = timeline::Qpc();
+    auto* nq = reinterpret_cast<ID3D12CommandQueue*>(q->get_native());
+    if (tagged % 256 == 1) timeline::Calibrate(nq);
+    const uint32_t t = uint32_t(nq->GetDesc().Type);
     ++nExecQ[t < 4 ? t : 3];
     info[slot].queue.store(int8_t(t), std::memory_order_relaxed);
 }
@@ -616,7 +806,8 @@ void Harvest(bool all) {
             if (a && b > a && double(b - a) * msPerTick < 200.0) {
                 sumMs[i.eye][i.task] += double(b - a) * msPerTick; ++lists[i.eye][i.task]; ++nOk;
                 const int q = i.queue.load(std::memory_order_relaxed);
-                if (q == 0 || q == 2) spans[q].emplace_back(a, b);
+                if ((q == 0 || q == 2) && i.task < ModFirst) spans[q].emplace_back(a, b);   // the game's alone (the mod's: timeline)
+                if (q >= 0) { std::lock_guard lock(timeline::mx); timeline::recs.push_back({i.pair, i.eye, i.task, int8_t(q), a, b, i.submit}); }
                 steps::Harvest(s, i.task, i.eye, names[i.task][0] ? names[i.task] : "?");
             }
             else if (!a || !b) { ++nZero; if (!a) ++nZeroA; if (!b) ++nZeroB; } else ++nBad;
@@ -727,7 +918,8 @@ void Request(unsigned request, unsigned pairs) {
     if (!request) { active = false; return; }
     std::memset(sumMs, 0, sizeof sumMs); std::memset(lists, 0, sizeof lists);
     for (auto& v : spans) v.clear();
-    carry::Reset(); steps::Reset();
+    carry::Reset(); steps::Reset(); timeline::Reset();
+    for (int k = 0; k < ModKinds; ++k) std::snprintf(names[ModFirst + k], sizeof names[0], "%s", ModNames[k]);
     std::strcpy(names[OutsideTasks], "(eye pass, outside the render tasks)");
     std::strcpy(names[BetweenPasses], "(outside the eye passes, after this eye)");
     pairsCaptured = 0; dropped = 0; remaining = pairs ? pairs : 360; drain = 0;
@@ -744,6 +936,7 @@ bool Active() noexcept { return active.load(std::memory_order_relaxed) || listTa
 void TrackTasks() noexcept { trackTasks = true; }
 const char* CurrentTaskName() noexcept { return t_task >= 0 && t_task < OutsideTasks && names[t_task][0] ? names[t_task] : nullptr; }
 void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
+    if (active.load(std::memory_order_relaxed)) timeline::Enter(index < OutsideTasks ? index : -1, eyeNow.load(std::memory_order_relaxed), pairNow.load(std::memory_order_relaxed));
     if (index >= OutsideTasks) { t_task = -1; return; }
     t_task = index; t_tagged = nullptr; t_taskList = nullptr;
     t_taskBit = 0;
@@ -756,8 +949,33 @@ void TaskEnter(uint8_t index, uint64_t namePointer) noexcept {
         }
     }
 }
-void TaskLeave() noexcept { t_task = -1; t_tagged = nullptr; t_taskList = nullptr; t_taskBit = 0; }
+// The mod's own lists on the game's queue, timed like the game's (local, 2026-12-18): ModBegin just after the list's
+// Reset, ModEnd just before its Close, ModSubmitted just after ExecuteCommandLists.
+uint32_t ModBegin(void* native, int kind, int eye) noexcept {
+    auto* list = static_cast<ID3D12GraphicsCommandList*>(native);
+    if (!list || kind < 0 || kind >= ModKinds || !active.load(std::memory_order_relaxed) || failed.load() || !Setup(list)) return UINT32_MAX;
+    const uint32_t slot = nextSlot.fetch_add(1) % Slots;
+    uint32_t expected = 0;
+    if (!info[slot].state.compare_exchange_strong(expected, 1)) { ++dropped; return UINT32_MAX; }
+    info[slot].pair = pairNow.load(); info[slot].task = int8_t(ModFirst + kind); info[slot].eye = int8_t(eye & 1); info[slot].queue.store(-1); info[slot].list = list; info[slot].submit = 0;
+    list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+    return slot;
+}
+void ModEnd(void* native, uint32_t slot) noexcept {
+    auto* list = static_cast<ID3D12GraphicsCommandList*>(native);
+    if (!list || slot >= Slots || info[slot].list != list || info[slot].state.load() != 1) return;
+    list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+    list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, readback.Get(), uint64_t(slot) * 2 * sizeof(uint64_t));
+    info[slot].state.store(2, std::memory_order_release);
+}
+void ModSubmitted(uint32_t slot) noexcept {
+    if (slot >= Slots) return;
+    info[slot].submit = timeline::Qpc(); info[slot].queue.store(0, std::memory_order_relaxed);
+}
+void FrameMark(int kind) noexcept { if (active.load(std::memory_order_relaxed) && kind >= 4 && kind < timeline::MarkKinds) timeline::AddMark(kind); }
+void TaskLeave() noexcept { timeline::Leave(); t_task = -1; t_tagged = nullptr; t_taskList = nullptr; t_taskBit = 0; }
 void SetEye(int eye) noexcept {
+    if (active.load(std::memory_order_relaxed)) { const int was = eyeNow.load(std::memory_order_relaxed); if (eye >= 0) timeline::AddMark(eye * 2); else if (was >= 0) timeline::AddMark(was * 2 + 1); }
     if (eye >= 0) { lastEye.store(eye, std::memory_order_relaxed); if (active.load(std::memory_order_relaxed)) carry::EndPass(); }
     eyeNow.store(eye, std::memory_order_relaxed);
 }
@@ -769,7 +987,7 @@ void EndPair() noexcept {
         if (ready.load() && remaining && !--remaining) { active = false; drain = Lag + 2; }
     } else if (drain) {
         Harvest(false);
-        if (!--drain) { Harvest(true); Report(); if (steps::wanted.load()) steps::Report(pairsCaptured); carry::Report(); }
+        if (!--drain) { Harvest(true); Report(); timeline::Report(); if (steps::wanted.load()) steps::Report(pairsCaptured); carry::Report(); }
     }
 }
 

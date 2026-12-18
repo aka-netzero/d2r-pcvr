@@ -31,6 +31,13 @@ void TaskLeave() noexcept;
 void SetEye(int eye) noexcept;
 // Once a pair, after the right eye: collects what the GPU finished a few pairs ago; reports at the end.
 void EndPair() noexcept;
+// Local (2026-12-18): the mod's own lists on the game's queue, in the same capture. kind: 0 eye copy + overlays,
+// 1 interface copy, 2 map copy, 3 panel uploads. ModBegin after the list's Reset (UINT32_MAX: not timed), ModEnd
+// before its Close, ModSubmitted after ExecuteCommandLists. FrameMark: 4 xrWaitFrame called, 5 returned, 6 xrEndFrame.
+uint32_t ModBegin(void* list, int kind, int eye) noexcept;
+void ModEnd(void* list, uint32_t slot) noexcept;
+void ModSubmitted(uint32_t slot) noexcept;
+void FrameMark(int kind) noexcept;
 
 }  // namespace taskgpu
 
