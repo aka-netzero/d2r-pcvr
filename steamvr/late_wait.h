@@ -42,7 +42,10 @@ inline const char* Reason(Why w){
 }
 // What this frame is asked with: the key, the readout Active, a pair of both
 // eyes (not by turns, not a menu's frame), SteamVR, and the clock (ms).
-struct Ask {bool wanted=false,generating=false,pair=false,steamVr=false;double nowMs=0;};
+// always (local, 2026-12-18, [render] late_wait): the late order on SteamVR without frame generation too. There
+// SteamVR's own xrWaitFrame holds the game until the GPU has finished the pair before (its right eye, 5-6 ms a pair
+// measured on a 2080 Ti); late, the first eye is drawn meanwhile. Neither frame generation nor a doubled period asked.
+struct Ask {bool wanted=false,generating=false,pair=false,steamVr=false,always=false;double nowMs=0;};
 struct Plan {
     Why why=Why::KeyOff;
     int64_t time=0,period=0;   // late: the time the head and hands are found for, and the period given on
@@ -77,8 +80,8 @@ struct Tracker {
     // Decided once a frame, before it is opened; Posed() then notes when it found its head.
     Plan Decide(const Ask& a)const{
         Plan p;
-        p.why=!a.wanted?Why::KeyOff:!a.generating?Why::NotGenerating:!a.pair?Why::NotPair:!a.steamVr?Why::NotSteamVr:
-              !known?Why::NoFrameBefore:!drawn?Why::NotDrawn:!Doubled()?Why::PeriodNotDoubled:
+        p.why=!(a.wanted||a.always)?Why::KeyOff:!a.always&&!a.generating?Why::NotGenerating:!a.pair?Why::NotPair:!a.steamVr?Why::NotSteamVr:
+              !known?Why::NoFrameBefore:!drawn?Why::NotDrawn:!a.always&&!Doubled()?Why::PeriodNotDoubled:
               !(posedAtMs>0&&a.nowMs-posedAtMs<GapMs)?Why::Gap:Why::On;
         if(p.Late()){p.time=Expected(a.nowMs-posedAtMs);p.period=period;}
         return p;

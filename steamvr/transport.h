@@ -34,6 +34,9 @@ void ConfigureFrameGeneration(float mode,float preset,float scale);
 // [render] frame_generation_late_wait (late_wait.h): while OFXR Bridge makes frames on SteamVR, a pair's
 // xrWaitFrame and xrBeginFrame come after its first eye's draw. Off unless set.
 void ConfigureFrameGenerationLateWait(bool enabled);
+// Local: [render] late_wait (off unless set): the same late order on SteamVR without frame generation (late_wait.h
+// Ask::always) - the first eye drawn while SteamVR's wait would hold the game for the GPU.
+void ConfigureLateWait(bool enabled);
 // [render] frame_generation_bridge_log (off unless set): OFXR Bridge's own flight log (0.4.0 and later), beside the layer,
 // from its next start (framegen::ProfileSettings).
 void ConfigureFrameGenerationBridgeLog(bool enabled);

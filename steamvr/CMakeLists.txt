@@ -187,6 +187,7 @@ add_executable(frame-generation-test frame_generation_test.cpp)
 add_executable(layer-slots-test layer_slots_test.cpp)
 add_executable(setup-generation-test setup_generation_test.cpp)
 add_executable(late-wait-test late_wait_test.cpp)
+target_compile_options(late-wait-test PRIVATE -UNDEBUG)   # asserts on in a Release build
 target_include_directories(d2rl-pcvr PRIVATE ${ROOT}/shared ${ROOT}/external/flatvr ${ROOT}/external/bodywalk ${ROOT}/external/reshade/include ${CMAKE_CURRENT_SOURCE_DIR} ${OPENXR_SDK}/include)
 target_link_libraries(d2rl-pcvr PRIVATE d2rcam minhook user32 gdi32 framevr-runtime)
 # VR Settings drawing layer: Direct2D + DirectWrite with the embedded menu fonts.
