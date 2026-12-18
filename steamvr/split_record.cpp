@@ -65,9 +65,13 @@ struct Cap {
     uint32_t actions = 0, commands = 0;
 };
 struct Hdr { uint16_t op; uint16_t pad; uint32_t size; };
-thread_local Cap* t_cap = nullptr;
+// Which list each slot keeps is held apart from the Cap, so looking up never reads a Cap of another list (one
+// that another thread may be freeing). A list is recorded, closed and reset on different threads by the game,
+// one at a time, so a Cap is only ever touched by whichever thread holds its list right now: no per-thread
+// cache (a thread's cached Cap can be freed by the thread that closes the list, and then match it again).
 constexpr int Slots = 16;   // lists kept at once (each extra one goes the old way)
 std::atomic<Cap*> g_slots[Slots];
+std::atomic<L*> g_slotList[Slots];
 std::atomic<int> g_nCap{0};
 
 template <class T> T* Put(Cap* c, uint16_t op, size_t extra = 0) {
@@ -78,15 +82,26 @@ template <class T> T* Put(Cap* c, uint16_t op, size_t extra = 0) {
     return new (c->buf.data() + at + sizeof(Hdr)) T{};
 }
 Cap* Find(L* s) {
-    if (t_cap && t_cap->list == s) return t_cap;
-    if (!g_nCap.load(std::memory_order_relaxed)) return nullptr;
-    for (auto& slot : g_slots)
-        if (Cap* c = slot.load(std::memory_order_acquire); c && c->list == s) { t_cap = c; return c; }
+    if (!g_nCap.load(std::memory_order_acquire)) return nullptr;
+    for (int i = 0; i < Slots; ++i)
+        if (g_slotList[i].load(std::memory_order_acquire) == s) return g_slots[i].load(std::memory_order_acquire);
     return nullptr;
 }
+bool Slot(Cap* c) {
+    for (int i = 0; i < Slots; ++i) {
+        Cap* e = nullptr;
+        if (g_slots[i].compare_exchange_strong(e, c)) { g_slotList[i].store(c->list, std::memory_order_release); g_nCap.fetch_add(1); return true; }
+    }
+    return false;
+}
 void Unslot(Cap* c) {
-    for (auto& slot : g_slots) { Cap* e = c; if (slot.compare_exchange_strong(e, nullptr)) { g_nCap.fetch_sub(1); break; } }
-    if (t_cap == c) t_cap = nullptr;
+    for (int i = 0; i < Slots; ++i)
+        if (g_slots[i].load(std::memory_order_acquire) == c) {
+            g_slotList[i].store(nullptr, std::memory_order_release);   // the list first: no lookup finds a slot on its way out
+            g_slots[i].store(nullptr, std::memory_order_release);
+            g_nCap.fetch_sub(1);
+            return;
+        }
 }
 
 // --- stats ------------------------------------------------------------------------------------------------------------
@@ -475,9 +490,7 @@ HRESULT STDMETHODCALLTYPE HReset(L* s, ID3D12CommandAllocator* a, ID3D12Pipeline
     const HRESULT hr = reinterpret_cast<ResetFn>(g_orig[10])(s, a, pso);
     if (SUCCEEDED(hr) && g_ready.load(std::memory_order_relaxed) && g_wanted.load(std::memory_order_relaxed) && s->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && TaskWanted()) {
         Cap* c = new Cap; c->list = s; c->initialPso = pso; c->buf.reserve(256 * 1024);
-        bool in = false;
-        for (auto& slot : g_slots) { Cap* e = nullptr; if (slot.compare_exchange_strong(e, c)) { in = true; break; } }
-        if (in) { g_nCap.fetch_add(1); t_cap = c; } else delete c;
+        if (!Slot(c)) delete c;
     }
     return hr;
 }

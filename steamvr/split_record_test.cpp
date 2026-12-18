@@ -9,6 +9,10 @@
 #include <cstring>
 #include <cstdint>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <functional>
+#include <condition_variable>
 #include "MinHook.h"
 #include "split_record.h"
 
@@ -106,13 +110,11 @@ static void Setup(Gpu& g) {
     g.dev->CreateShaderResourceView(g.sb, &srv, g.srvHeap->GetCPUDescriptorHandleForHeapStart());
 }
 
-// The frame: recorded into a list of the queue's type, run, read back.
-static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
-    ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* l = nullptr;
-    CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al)));
-    CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, nullptr, IID_PPV_ARGS(&l)));
-    CHECK(l->Close());
-    CHECK(l->Reset(al, g.psoA));   // (the reset the splitter keeps the list at)
+static size_t Diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) { size_t n = 0; for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i]; return n; }
+
+// The frame, in three parts (so two threads can share one list the way the game does): the start after a reset,
+// draws [from, to), and the end up to Close.
+static void Begin(Gpu& g, ID3D12GraphicsCommandList* l) {
     ID3D12DescriptorHeap* heaps[] = {g.srvHeap};
     l->SetDescriptorHeaps(1, heaps);
     l->SetGraphicsRootSignature(g.rs);
@@ -127,10 +129,14 @@ static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VERTEX_BUFFER_VIEW vbv{g.vb->GetGPUVirtualAddress(), 32, 8}; l->IASetVertexBuffers(0, 1, &vbv);
     D3D12_INDEX_BUFFER_VIEW ibv{g.ib->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R16_UINT}; l->IASetIndexBuffer(&ibv);
-    for (int i = 0; i < 600; ++i) {
+}
+static void Draws(Gpu& g, ID3D12GraphicsCommandList* l, bool renderPass, int from, int to) {
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    if (from == 300) { D3D12_VIEWPORT v2{16, 8, float(W) - 40, float(H) - 20, 0, 1}; D3D12_RECT s2{4, 4, LONG(W) - 30, LONG(H) - 2}; l->RSSetViewports(1, &v2); l->RSSetScissorRects(1, &s2); }
+    for (int i = from; i < to; ++i) {
         if (i % 75 == 0) l->SetPipelineState((i / 75) % 2 ? g.psoB : g.psoA);
         if (i % 50 == 25) { const float bf[] = {float(i % 7) / 7, .5f, .25f, 1}; l->OMSetBlendFactor(bf); }
-        if (i == 300) { D3D12_VIEWPORT v2{16, 8, float(W) - 40, float(H) - 20, 0, 1}; D3D12_RECT s2{4, 4, LONG(W) - 30, LONG(H) - 2}; l->RSSetViewports(1, &v2); l->RSSetScissorRects(1, &s2); }
+        if (i == 300 && from != 300) { D3D12_VIEWPORT v2{16, 8, float(W) - 40, float(H) - 20, 0, 1}; D3D12_RECT s2{4, 4, LONG(W) - 30, LONG(H) - 2}; l->RSSetViewports(1, &v2); l->RSSetScissorRects(1, &s2); }
         if (renderPass && i == 450) {   // a call it does not keep: what was kept goes first, then the list the old way
             D3D12_RENDER_PASS_RENDER_TARGET_DESC rp{}; rp.cpuDescriptor = rtv;
             rp.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE; rp.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
@@ -146,6 +152,8 @@ static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
         if (i % 9 == 4) l->SetGraphicsRoot32BitConstant(0, *reinterpret_cast<const UINT*>(&c[3]) ^ 0x8000u, 3);
         l->DrawIndexedInstanced(6, 1 + i % 3, 0, 0, i % 4);
     }
+}
+static void End(Gpu& g, ID3D12GraphicsCommandList* l) {
     D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = g.rt;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     l->ResourceBarrier(1, &b);
@@ -156,14 +164,55 @@ static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
     l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter); l->ResourceBarrier(1, &b);
     CHECK(l->Close());
+}
+static std::vector<uint8_t> Run(Gpu& g, ID3D12GraphicsCommandList* l) {
     ID3D12CommandList* ls[] = {l}; g.q->ExecuteCommandLists(1, ls);
     g.Wait();
     std::vector<uint8_t> px(W * H * 4);
     void* p = nullptr; CHECK(g.readback->Map(0, nullptr, &p)); std::memcpy(px.data(), p, px.size()); g.readback->Unmap(0, nullptr);
+    return px;
+}
+// One list of its own, recorded on this thread, run, read back.
+static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
+    ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* l = nullptr;
+    CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al)));
+    CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, nullptr, IID_PPV_ARGS(&l)));
+    CHECK(l->Close());
+    CHECK(l->Reset(al, g.psoA));   // (the reset the splitter keeps the list at)
+    Begin(g, l); Draws(g, l, renderPass, 0, 600); End(g, l);
+    auto px = Run(g, l);
     l->Release(); al->Release();
     return px;
 }
-static size_t Diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) { size_t n = 0; for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i]; return n; }
+// A thread that lives through the whole test and runs what it is given, one thing at a time.
+struct Lane {
+    std::mutex m; std::condition_variable cv; std::function<void()> job; bool quit = false; std::thread t;
+    Lane() : t([this] { for (;;) { std::unique_lock k(m); cv.wait(k, [this] { return job || quit; }); if (!job) return; job(); job = nullptr; cv.notify_all(); } }) {}
+    void Do(std::function<void()> f) { std::unique_lock k(m); job = std::move(f); cv.notify_all(); cv.wait(k, [this] { return !job; }); }
+    ~Lane() { { std::lock_guard k(m); quit = true; } cv.notify_all(); t.join(); }
+};
+// As the game does: one list used frame after frame, reset and started on one thread, finished and closed on
+// another, and the two threads trading places every frame (so each starts a list the other closed last time).
+static bool Shared(Gpu& g, const std::vector<uint8_t>& want) {
+    ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* l = nullptr;
+    CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al)));
+    CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, nullptr, IID_PPV_ARGS(&l)));
+    CHECK(l->Close());
+    Lane lanes[2];
+    for (Lane& x : lanes) x.Do([] { splitrec::test::ForceKeep(true); });
+    const uint32_t splits0 = splitrec::test::Splits();
+    bool ok = true;
+    for (int round = 0; round < 40 && ok; ++round) {
+        lanes[round % 2].Do([&] { CHECK(al->Reset()); CHECK(l->Reset(al, g.psoA)); Begin(g, l); Draws(g, l, false, 0, 300); });
+        lanes[(round + 1) % 2].Do([&] { Draws(g, l, false, 300, 600); End(g, l); });
+        const auto px = Run(g, l);
+        if (const size_t d = Diff(want, px)) { std::printf("split record test: FAILED - a list shared by two threads drew a picture that differs in %zu bytes (round %d)\n", d, round); ok = false; }
+    }
+    if (ok && splitrec::test::Splits() - splits0 < 40) { std::printf("split record test: FAILED - %u of 40 shared-list frames were split\n", splitrec::test::Splits() - splits0); ok = false; }
+    for (Lane& x : lanes) x.Do([] { splitrec::test::ForceKeep(false); });
+    l->Release(); al->Release();
+    return ok;
+}
 
 int main() {
     Gpu g; Setup(g);
@@ -191,10 +240,11 @@ int main() {
     const auto rp = Draw(g, true);
     const uint32_t flushed = splitrec::test::Flushed() - flushed0;
     splitrec::test::ForceKeep(false);
+    if (!Shared(g, before)) return 1;
     if (const size_t d = Diff(before, passed)) { std::printf("split record test: FAILED - passed-through picture differs in %zu bytes\n", d); return 1; }
     if (splits < 5) { std::printf("split record test: FAILED - %u of 5 lists were split\n", splits); return 1; }
     if (const size_t d = Diff(beforeRp, rp)) { std::printf("split record test: FAILED - picture with a render pass differs in %zu bytes\n", d); return 1; }
     if (flushed != 1) { std::printf("split record test: FAILED - the render pass sent %u lists the old way, not 1\n", flushed); return 1; }
-    std::printf("split record test: 600 draws, %zu pixels drawn: the same bytes recorded the old way, passed through, split into 4 (5 times), and sent the old way part-way at a render pass\n", lit);
+    std::printf("split record test: 600 draws, %zu pixels drawn: the same bytes recorded the old way, passed through, split into 4 (5 times), sent the old way part-way at a render pass, and split 40 times on a list two threads take turns with\n", lit);
     return 0;
 }
