@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <vector>
 #include <thread>
+#include <chrono>
 #include <mutex>
 #include <functional>
 #include <condition_variable>
@@ -172,6 +173,7 @@ static std::vector<uint8_t> Run(Gpu& g, ID3D12GraphicsCommandList* l) {
     void* p = nullptr; CHECK(g.readback->Map(0, nullptr, &p)); std::memcpy(px.data(), p, px.size()); g.readback->Unmap(0, nullptr);
     return px;
 }
+static double g_recordUs = 0; static int g_records = 0;   // recording time (start to Close), for the speed line
 // One list of its own, recorded on this thread, run, read back.
 static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
     ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* l = nullptr;
@@ -179,7 +181,9 @@ static std::vector<uint8_t> Draw(Gpu& g, bool renderPass) {
     CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, nullptr, IID_PPV_ARGS(&l)));
     CHECK(l->Close());
     CHECK(l->Reset(al, g.psoA));   // (the reset the splitter keeps the list at)
+    const auto t0 = std::chrono::steady_clock::now();
     Begin(g, l); Draws(g, l, renderPass, 0, 600); End(g, l);
+    g_recordUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(); ++g_records;
     auto px = Run(g, l);
     l->Release(); al->Release();
     return px;
@@ -241,6 +245,12 @@ int main() {
     const uint32_t flushed = splitrec::test::Flushed() - flushed0;
     splitrec::test::ForceKeep(false);
     if (!Shared(g, before)) return 1;
+    {   // speed: recording the same list straight through and split (more draws, so the split pays)
+        auto time = [&](bool keep) { splitrec::test::ForceKeep(keep); g_recordUs = 0; g_records = 0; for (int k = 0; k < 40; ++k) Draw(g, false); splitrec::test::ForceKeep(false); return g_recordUs / g_records; };
+        time(true);   // (warm: lists of ours and kept bytes made)
+        const double straight = time(false), split4 = time(true);
+        std::printf("split record test: speed - recording 600 draws to Close: %.0f us straight, %.0f us split into 4\n", straight, split4);
+    }
     if (const size_t d = Diff(before, passed)) { std::printf("split record test: FAILED - passed-through picture differs in %zu bytes\n", d); return 1; }
     if (splits < 5) { std::printf("split record test: FAILED - %u of 5 lists were split\n", splits); return 1; }
     if (const size_t d = Diff(beforeRp, rp)) { std::printf("split record test: FAILED - picture with a render pass differs in %zu bytes\n", d); return 1; }

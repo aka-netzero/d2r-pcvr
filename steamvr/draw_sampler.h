@@ -402,6 +402,7 @@ struct Report {
     std::vector<Row> waiters;         // waiting samples by who waits
     std::vector<Row> leaves;          // by function of the sampled instruction
     std::vector<Row> inclusive;       // game functions anywhere on the stack
+    std::vector<Row> calls;           // a game function and the game function it called next on the stack
     std::vector<Row> functions;       // of them, the watched ones (draw_sampler_watch), in the list's order; one never seen has no samples
     std::vector<Row> callers;         // graphics samples by the nearest game function
     std::vector<Row> systemCalls;     // samples in ntdll / win32u by function
@@ -510,7 +511,7 @@ inline Report Aggregate(const std::vector<Module>& modules, const Sample* sample
         k.wait = IsSystem(m.kind) && p.symbol && IsWaitName(p.symbol);
         return k;
     };
-    detail::Table kinds, mods, waits, waiters, leaves, inclusive, callers, systemCalls, hooks, foreign;
+    detail::Table kinds, mods, waits, waiters, leaves, inclusive, calls, callers, systemCalls, hooks, foreign;
     for (int k = 0; k < int(Kind::Count); ++k) { kinds.at[uint64_t(k)] = kinds.rows.size(); kinds.rows.push_back({KindName(Kind(k)), {}}); }
     for (size_t i = 0; i < count; ++i) {
         const Sample& s = samples[i];
@@ -531,6 +532,8 @@ inline Report Aggregate(const std::vector<Module>& modules, const Sample* sample
         // every game function on the stack once; the game function nearest the sampled instruction; the
         // first function outside the system's wrappers
         uint64_t seen[MaxFrames]; int seenCount = 0;
+        uint64_t seenCalls[MaxFrames]; int seenCallCount = 0;
+        const Known* below = nullptr;   // the game function met last walking up: the one this frame's function called
         const Known* nearestGame = nullptr;
         const Known* waiter = nullptr;
         for (int f = 0; f < n; ++f) {
@@ -539,6 +542,15 @@ inline Report Aggregate(const std::vector<Module>& modules, const Sample* sample
             if (!waiter && !IsSystem(k.where.kind)) waiter = &k;
             if (k.where.kind != Kind::Game) continue;
             if (!nearestGame) nearestGame = &k;
+            if (below && below->where.key != k.where.key) {
+                const uint64_t e = k.where.key * 0x9E3779B97F4A7C15ull ^ below->where.key;
+                if (std::find(seenCalls, seenCalls + seenCallCount, e) == seenCalls + seenCallCount) {
+                    seenCalls[seenCallCount++] = e;
+                    const Known* callee = below;
+                    calls.Add(e, eye, [&] { return k.label + " > " + callee->label; });
+                }
+            }
+            below = &k;
             if (std::find(seen, seen + seenCount, k.where.key) != seen + seenCount) continue;
             seen[seenCount++] = k.where.key;
             inclusive.Add(k.where.key, eye, [&] { return k.label; });
@@ -576,7 +588,7 @@ inline Report Aggregate(const std::vector<Module>& modules, const Sample* sample
     }
     r.kinds = std::move(kinds.rows);   // in Kind's order
     r.modules = mods.Sorted(); r.waits = waits.Sorted(); r.waiters = waiters.Sorted(); r.leaves = leaves.Sorted();
-    r.inclusive = inclusive.Sorted(); r.callers = callers.Sorted(); r.systemCalls = systemCalls.Sorted();
+    r.inclusive = inclusive.Sorted(); r.calls = calls.Sorted(); r.callers = callers.Sorted(); r.systemCalls = systemCalls.Sorted();
     r.hooks = hooks.Sorted(); r.foreign = foreign.Sorted();
     return r;
 }
@@ -856,6 +868,8 @@ inline std::string FileText(const Report& r, const std::vector<Module>& modules)
     table("3. Top 25 functions by the sampled instruction (self time)", r.leaves, 25, "none");
     table("4. Top 15 game functions on the stack (inclusive: a sample counts once for every game function it is inside)", r.inclusive, 15,
           "no game function on any sampled stack");
+    table("4c. Top 80 calls between game functions on the stack (caller > callee, the next game function up the stack; inclusive of the callee: "
+          "together they draw the tree under the eye pass)", r.calls, 80, "no game function called another on any sampled stack");
     if (!r.functions.empty()) {
         out += "\n4b. Watched game functions on the stack (inclusive, [debug] draw_sampler_watch; in the list's order)\n";
         out += "      %  ms/pass  left ms  right ms  samples  \n";
