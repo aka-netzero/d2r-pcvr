@@ -148,7 +148,10 @@ bool Setup(ID3D12GraphicsCommandList* list) {
             }
             return originalClose(self);
         }), reinterpret_cast<void**>(&originalClose));
-        ok = (created == MH_OK || created == MH_ERROR_ALREADY_CREATED) && MH_EnableHook(close) == MH_OK;
+        // (Already created means another hook of ours holds Close, [render] split_record: its trampoline is not
+        // ours to call, and originalClose would stay empty - no times rather than a call through nothing.)
+        ok = created == MH_OK && MH_EnableHook(close) == MH_OK;
+        if (created == MH_ERROR_ALREADY_CREATED) Say("Frame task GPU: the list's Close is hooked already ([render] split_record on this session): set split_record = 0 and restart for task GPU times");
         closeHooked = ok;
     }
     if (!ok) { failed = true; Say("Frame task GPU: could not set up the GPU timestamps (query heap, readback or the list's Close hook): no task GPU times"); return false; }
