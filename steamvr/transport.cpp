@@ -128,6 +128,7 @@
 #include "vr_settings_pointer.h"
 #include "frame_generation.h"
 #include "late_wait.h"
+#include "foveation_math.h"   // local: [render] unseen_rate (Visible)
 #include "../vr/settings_menu.h"
 #include "journal.h"
 #include "leather_menu.h"
@@ -397,6 +398,7 @@ std::atomic<bool> lateWaitAlways{false};   // local: [render] late_wait - withou
 // [render] frame_generation_bridge_log: OFXR Bridge's own flight log, from its next start.
 std::atomic<bool> frameGenBridgeLog{false};
 std::atomic<bool> symmetricProjection{true};
+std::atomic<float> unseenMargin{.04f};   // local: [render] unseen_margin, tangent units kept at full rate past the runtime's FOV
 std::atomic<bool> turnsFromDrawnEye{true};
 std::atomic<int> turnsKeepOwn{3};   // ConfigureTurnsKeepOwn: 0 off, 1 near things only, 2 everywhere, 3 the game's effects, 4 near things and effects
 std::atomic<float> turnsKeepGap{48},turnsKeepReach{96};   // ConfigureTurnsKeepNear: a 4096-wide eye's pixels
@@ -1418,6 +1420,8 @@ XrTime frameDisplayTime=0;
 double lastEndAtMs=0,lateWaitToldAt=0;
 uint32_t lateWaitSwitches=0;
 std::array<XrView,2> views{{{XR_TYPE_VIEW},{XR_TYPE_VIEW}}};
+std::array<XrFovf,2> recommendedFov{};   // local: the runtime's own FOVs, before symmetric_projection widens them ([render] unseen_rate)
+bool recommendedKnown=false;
 XrPosef head{};
 std::array<XrView,2> allyRuntimeViews{};
 uint64_t hostileVisibleSession=0,hostileVisibleAt=0;
@@ -9296,6 +9300,7 @@ bool Begin(bool pair=false) {
         // all describe the same frustum, including a live settings change.
         // LocateViews refreshes the original runtime FOVs on every frame.
         const bool centered=symmetricProjection.load();
+        recommendedFov={views[0].fov,views[1].fov};recommendedKnown=true;
         if(centered) {
             const auto& l=views[0].fov;const auto& r=views[1].fov;
             const auto f=math::EnclosingSymmetricFov(
@@ -11406,6 +11411,10 @@ void ConfigureSlowFrameLog(bool on) {
                                            :"Frame diagnostics: slow frames no longer logged");
 }
 void ConfigureSymmetricProjection(bool on) {symmetricProjection.store(on);}
+void ConfigureUnseen(bool on,float margin) {
+    unseenMargin.store(std::isfinite(margin)?std::clamp(margin,0.f,.5f):.04f);
+    foveation::ConfigureUnseen(on);
+}
 void QueuePlayerNotice(const char* text){std::lock_guard lock(pendingNoticeMutex);pendingNotice=text?text:"";}
 std::atomic<bool> steadyPlaces{true};
 std::atomic<bool> asyncSubmitWanted{false};
@@ -11513,6 +11522,12 @@ void BeginEye(int eye) {
     StartGpuEye(eye&1);
     const auto& f=views[eye&1].fov;
     const float l=std::tan(f.angleLeft),r=std::tan(f.angleRight),d=std::tan(f.angleDown),u=std::tan(f.angleUp);
+    {   // [render] unseen_rate: what of this eye's picture the headset shows (all of it unless the frustum was widened)
+        const auto& g=recommendedFov[eye&1];
+        const Visible v=recommendedKnown&&symmetricProjection.load()?
+            VisibleOf(l,r,d,u,std::tan(g.angleLeft),std::tan(g.angleRight),std::tan(g.angleDown),std::tan(g.angleUp),unseenMargin.load()):Visible{};
+        foveation::SetVisible(eye&1,v.x0,v.y0,v.x1,v.y1);
+    }
     if(eyeTracking.load()) {
         if(gazeValid)foveation::BeginEye(eye&1,gazeCenters[eye&1].x,gazeCenters[eye&1].y,true);
         else foveation::EndWorld();

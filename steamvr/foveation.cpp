@@ -17,6 +17,10 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
+#include <cmath>
+#include <algorithm>
+
+namespace hud { bool IsInterface(uint64_t resource); }   // vr/hud.cpp: the interface's layer, copied out to panels
 
 namespace framevr::foveation {
 namespace {
@@ -31,6 +35,11 @@ TrackingSwitch following;
 std::atomic<uint8_t> requestedRate{Rate2x2};
 std::atomic<float> inner{.55f},centerX{.5f},centerY{.5f};
 std::atomic<float> gazeInner{.35f};
+// [render] unseen_rate (local): the part of each eye's viewport never shown, at the coarsest rate (foveation_math.h).
+std::atomic<bool> unseenOn{false};
+std::atomic<uint32_t> unseenDraws{0};
+Visible visible[2];   // under maskLock
+uint8_t UnseenRate(){return additionalRates.load()?Rate4x4:Rate2x2;}
 std::atomic<int> eye{0};
 std::atomic<uint64_t> maskEpoch{1};
 std::atomic<uint64_t> stateGeneration{1},pipelineGeneration{1};
@@ -51,6 +60,7 @@ NativeMutex pipelineLock;
 std::unordered_map<uint64_t,Pipeline> pipelines;
 struct Mask {
     uint32_t w=0,h=0;int eye=0;float vx=0,vy=0,vw=0,vh=0,cx=0,cy=0,radius=0;uint8_t rate=0;
+    bool fovea=true;Visible vis{};   // fovea: the world's mask (ring and unseen); else the unseen part alone
     ComPtr<ID3D12Resource> texture,upload;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
@@ -73,6 +83,7 @@ inline constexpr GUID stateId={0x30889b19,0xcdc7,0x4649,{0xb9,0xb3,0x0d,0xc3,0x6
 struct State {
     ComPtr<vrs::CommandList5> native;
     bool queried=false,targets=false,world=false,hasMask=false;
+    bool full=false,iface=false,unseenOnly=false,cachedFovea=true;   // full: an eye-sized colour target, depth or not; iface: the interface's layer
     uint8_t reject=RejectUnknown;
     uint32_t w=0,h=0;
     viewport vp{};
@@ -147,12 +158,15 @@ ID3D12Resource* GetGazeMask(const State& state) {
         GazeGrid,GazeGrid,b.w,b.h,vp.width,vp.height,gazeInner.load(),GazeQuantizationMargin,RateName(rate),static_cast<unsigned long long>(GetTickCount64()-started));Say(line);
     gazeBanks.push_back(std::move(b));return gazeBanks.back().textures[index].Get();
 }
-ID3D12Resource* GetMask(const State& state) {
-    if(gazeDriven.load())return GetGazeMask(state);
+bool Same(const Visible& a,const Visible& b){return a.x0==b.x0&&a.y0==b.y0&&a.x1==b.x1&&a.y1==b.y1;}
+ID3D12Resource* GetMask(const State& state,bool fovea=true) {
+    if(gazeDriven.load())return fovea?GetGazeMask(state):nullptr;
     const auto& vp=state.vp;const float radius=inner.load(),cx=centerX.load(),cy=centerY.load();const int e=eye.load();const uint8_t rate=PeripheralRate();
-    for(auto& m:masks)if(m.w==state.w&&m.h==state.h&&m.eye==e&&m.vx==vp.x&&m.vy==vp.y&&m.vw==vp.width&&m.vh==vp.height&&m.cx==cx&&m.cy==cy&&m.radius==radius&&m.rate==rate)return m.texture.Get();
+    const bool cull=unseenOn.load();   // the caller holds maskLock (visible[] too)
+    const Visible vis=cull?visible[e&1]:Visible{};
+    for(auto& m:masks)if(m.w==state.w&&m.h==state.h&&m.eye==e&&m.vx==vp.x&&m.vy==vp.y&&m.vw==vp.width&&m.vh==vp.height&&m.cx==cx&&m.cy==cy&&m.radius==radius&&m.rate==rate&&m.fovea==fovea&&Same(m.vis,vis))return m.texture.Get();
     if(masks.size()>=32){Say("Frame foveation: viewport cache limit reached; using full quality until restart");ready=false;return nullptr;}
-    Mask m;m.w=state.w;m.h=state.h;m.eye=e;m.vx=vp.x;m.vy=vp.y;m.vw=vp.width;m.vh=vp.height;m.cx=cx;m.cy=cy;m.radius=radius;m.rate=rate;
+    Mask m;m.w=state.w;m.h=state.h;m.eye=e;m.vx=vp.x;m.vy=vp.y;m.vw=vp.width;m.vh=vp.height;m.cx=cx;m.cy=cy;m.radius=radius;m.rate=rate;m.fovea=fovea;m.vis=vis;
     D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=(m.w+tile-1)/tile;d.Height=(m.h+tile-1)/tile;
     d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;d.Format=DXGI_FORMAT_R8_UINT;
     D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
@@ -165,10 +179,11 @@ ID3D12Resource* GetMask(const State& state) {
     if(!Hr(nativeDevice->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&u,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&m.upload)),"create rate upload"))return nullptr;
     uint8_t* data=nullptr;D3D12_RANGE range{};
     if(!Hr(m.upload->Map(0,&range,reinterpret_cast<void**>(&data)),"map rate upload"))return nullptr;
-    std::memset(data,0,size_t(bytes));uint32_t coarse=0;
+    std::memset(data,0,size_t(bytes));uint32_t coarse=0,unseen=0;
     for(uint32_t y=0;y<d.Height;++y)for(uint32_t x=0;x<d.Width;++x){
-        const auto value=FixedRate(x,y,tile,vp.x,vp.y,vp.width,vp.height,cx,cy,radius,rate);
-        data[fp.Offset+y*fp.Footprint.RowPitch+x]=value;coarse+=value!=0;
+        const bool hidden=cull&&Unseen(x,y,tile,vp.x,vp.y,vp.width,vp.height,vis);
+        const auto value=hidden?UnseenRate():fovea?FixedRate(x,y,tile,vp.x,vp.y,vp.width,vp.height,cx,cy,radius,rate):uint8_t(0);
+        data[fp.Offset+y*fp.Footprint.RowPitch+x]=value;coarse+=value!=0;unseen+=hidden;
     }
     m.upload->Unmap(0,nullptr);
     if(!Hr(nativeDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&m.allocator)),"create rate allocator")||
@@ -180,14 +195,25 @@ ID3D12Resource* GetMask(const State& state) {
     barrier.Transition={m.texture.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COPY_DEST,vrs::sourceState};m.commands->ResourceBarrier(1,&barrier);
     if(!Hr(m.commands->Close(),"close rate list"))return nullptr;
     ID3D12CommandList* lists[]={m.commands.Get()};nativeQueue->ExecuteCommandLists(1,lists);
-    char line[230];std::snprintf(line,sizeof line,"Frame foveation: eye %d mask %llux%u for %ux%u viewport %.0fx%.0f, center %.3f,%.3f, inner %.2f; %u peripheral %s tiles",e,(unsigned long long)d.Width,d.Height,m.w,m.h,vp.width,vp.height,cx,cy,radius,coarse,RateName(rate));Say(line);
+    char line[300];std::snprintf(line,sizeof line,"Frame foveation: eye %d %s mask %llux%u for %ux%u viewport %.0fx%.0f, center %.3f,%.3f, inner %.2f; %u coarse tiles, %u of them unseen (%s; seen x %.3f-%.3f y %.3f-%.3f)",
+        e,fovea?"world":"unseen-only",(unsigned long long)d.Width,d.Height,m.w,m.h,vp.width,vp.height,cx,cy,radius,coarse,unseen,RateName(UnseenRate()),vis.x0,vis.x1,vis.y0,vis.y1);Say(line);
     masks.push_back(std::move(m));return masks.back().texture.Get();
 }
 void Apply(command_list* cl,State& s) {
     s.dirty=false;s.appliedEpoch=maskEpoch.load(std::memory_order_relaxed);
-    const bool want=ready.load(std::memory_order_relaxed)&&enabled.load(std::memory_order_relaxed)&&worldDrawing.load(std::memory_order_relaxed)&&!s.reject&&s.targets&&
+    const bool base=ready.load(std::memory_order_relaxed)&&enabled.load(std::memory_order_relaxed)&&worldDrawing.load(std::memory_order_relaxed)&&
         s.vp.width>=screenW*.45f&&s.vp.height>=screenH*.45f&&s.vp.x>=0&&s.vp.y>=0&&s.vp.x+s.vp.width<=s.w+1&&s.vp.y+s.vp.height<=s.h+1&&
         std::abs(s.vp.width/s.vp.height-float(screenW)/screenH)<.04f;
+    const bool fovea=base&&!s.reject&&s.targets;
+    // [render] unseen_rate: any other draw into an eye-sized colour target - post-processing, outlines, depth-tested
+    // transparency - coarse only where the eye never sees. Not the interface's layer (copied out to panels), not
+    // blending without a depth test (the interface's own pieces, overlays), not an unknown or multisampled pipeline.
+    const auto r=s.reject;
+    const bool whole=s.vp.x==0&&s.vp.y==0&&std::abs(s.vp.width-float(s.w))<=1&&std::abs(s.vp.height-float(s.h))<=1;   // the viewport is the whole picture
+    const bool unseen=!fovea&&base&&whole&&unseenOn.load(std::memory_order_relaxed)&&!gazeDriven.load(std::memory_order_relaxed)&&s.full&&!s.iface&&
+        !(r&(RejectUnknown|RejectPixel|RejectSamples))&&(!(r&RejectBlend)||(s.targets&&!(r&RejectDepth)));
+    const bool want=fovea||unseen;
+    s.unseenOnly=unseen;
     if(!want&&!s.applied){s.hasMask=false;return;}
     if(!s.queried){
         s.queried=true;auto* native=reinterpret_cast<IUnknown*>(cl->get_native());
@@ -199,13 +225,14 @@ void Apply(command_list* cl,State& s) {
     ID3D12Resource* image=nullptr;
     if(want){
         const auto current=maskEpoch.load();
-        if(s.epoch!=current){
+        if(s.epoch!=current||s.cachedFovea!=fovea){
             // Take a reference before releasing the cache lock. Shutdown
             // closes admission under the same lock before draining the queue.
             std::lock_guard lock(maskLock);
             if(ready&&worldDrawing&&current==maskEpoch.load()){
-                s.cached=GetMask(s);
+                s.cached=GetMask(s,fovea);
                 s.epoch=current;
+                s.cachedFovea=fovea;
             }else{
                 s.cached.Reset();
                 s.dirty=true;
@@ -258,20 +285,29 @@ void BindPipeline(command_list* cl,pipeline_stage stages,pipeline p){
 void BindTargets(command_list* cl,uint32_t count,const resource_view* rtvs,resource_view dsv){
     if(!following.On())return;
     FRAME_PROFILE_SAMPLED(FoveationTargets);
-    auto& s=*Get(cl);const auto oldW=s.w,oldH=s.h;s.targets=s.world=false;s.w=s.h=0;
-    if(ready&&count>0&&count<=8&&rtvs&&rtvs[0].handle&&dsv.handle){
-        auto* dev=cl->get_device();const auto color=resources::Describe(dev,resources::Resolve(dev,rtvs[0]));
-        const auto depth=resources::Describe(dev,resources::Resolve(dev,dsv));
+    auto& s=*Get(cl);const auto oldW=s.w,oldH=s.h;s.targets=s.world=s.full=s.iface=false;s.w=s.h=0;
+    if(ready&&count>0&&count<=8&&rtvs&&rtvs[0].handle) {
+        auto* dev=cl->get_device();const auto colorResource=resources::Resolve(dev,rtvs[0]);const auto color=resources::Describe(dev,colorResource);
         s.w=color.texture.width;s.h=color.texture.height;
-        s.world=color.type==resource_type::texture_2d&&s.w>=screenW*.45f&&s.h>=screenH*.45f&&std::abs(float(s.w)/s.h-float(screenW)/screenH)<.04f;
-        s.targets=s.world&&color.texture.samples==1&&depth.type==resource_type::texture_2d&&
-            depth.texture.samples==1&&depth.texture.width==s.w&&depth.texture.height==s.h;
+        const bool sized=color.type==resource_type::texture_2d&&s.w>=screenW*.45f&&s.h>=screenH*.45f&&std::abs(float(s.w)/s.h-float(screenW)/screenH)<.04f;
         // The image must cover all bound outputs, including auxiliary MRTs.
-        for(uint32_t i=1;s.targets&&i<count;++i){
+        bool outputs=true;
+        for(uint32_t i=1;outputs&&i<count;++i){
             if(!rtvs[i].handle)continue;
             const auto target=resources::Describe(dev,resources::Resolve(dev,rtvs[i]));
-            s.targets=target.type==resource_type::texture_2d&&target.texture.samples==1&&
+            outputs=target.type==resource_type::texture_2d&&target.texture.samples==1&&
                 target.texture.width==s.w&&target.texture.height==s.h;
+        }
+        // Unseen-only shading: the eye's own picture or one at exactly half its size - never merely a big square texture
+        // (the game draws others, 5472x5472 among them), whose pixels are not the eye's.
+        const auto exact=[&](uint32_t div){return std::abs(int(s.w)*int(div)-int(screenW))<=int(div)&&std::abs(int(s.h)*int(div)-int(screenH))<=int(div);};   // within a pixel
+        s.full=outputs&&color.type==resource_type::texture_2d&&color.texture.samples==1&&(exact(1)||exact(2));
+        s.iface=s.full&&::hud::IsInterface(colorResource.handle);
+        if(dsv.handle) {
+            const auto depth=resources::Describe(dev,resources::Resolve(dev,dsv));
+            s.world=sized;
+            s.targets=s.world&&outputs&&color.texture.samples==1&&depth.type==resource_type::texture_2d&&
+                depth.texture.samples==1&&depth.texture.width==s.w&&depth.texture.height==s.h;
         }
     }
     if(s.w!=oldW||s.h!=oldH)s.epoch=0;
@@ -282,14 +318,14 @@ bool BeginPass(command_list* cl,uint32_t count,const render_pass_render_target_d
     std::array<resource_view,8> rtvs{};for(uint32_t i=0;i<std::min(count,8u);++i)rtvs[i]=rts[i].view;
     BindTargets(cl,std::min(count,8u),rtvs.data(),ds?ds->view:resource_view{});return false;
 }
-bool EndPass(command_list* cl){if(!following.On())return false;auto& s=*Get(cl);s.targets=s.world=false;s.dirty=true;return false;}
+bool EndPass(command_list* cl){if(!following.On())return false;auto& s=*Get(cl);s.targets=s.world=s.full=s.iface=false;s.dirty=true;return false;}
 void Viewports(command_list* cl,uint32_t first,uint32_t count,const viewport* vps){
     if(!following.On())return;
     auto& s=*Get(cl);const auto old=s.vp;if(first==0&&count==1)s.vp=vps[0];else s.vp={};
     if(std::memcmp(&old,&s.vp,sizeof old)!=0){s.epoch=0;s.dirty=true;}
 }
 Coverage Classify(const State& s){
-    if(s.hasMask)return Covered;
+    if(s.hasMask&&!s.unseenOnly)return Covered;
     if(!s.targets)return TargetMismatch;
     const auto r=s.reject;
     if(r&RejectUnknown)return UnknownPipeline;
@@ -301,13 +337,14 @@ Coverage Classify(const State& s){
 }
 // Diagnostic counts do not need a contended atomic on every game draw.
 // At most 255 pending draws per recording thread cross a sample boundary.
-struct PendingCounts {uint32_t shaded=0,full=0;std::array<uint32_t,CoverageCount> world{};};
+struct PendingCounts {uint32_t shaded=0,full=0,unseen=0;std::array<uint32_t,CoverageCount> world{};};
 thread_local PendingCounts pending;
 void Count(const State& s){
     if(s.hasMask)++pending.shaded;else ++pending.full;
+    if(s.hasMask&&s.unseenOnly)++pending.unseen;
     if(s.world&&worldDrawing.load(std::memory_order_relaxed))++pending.world[Classify(s)];
     if(pending.shaded+pending.full<256)return;
-    shadedDraws.fetch_add(pending.shaded,std::memory_order_relaxed);fullDraws.fetch_add(pending.full,std::memory_order_relaxed);
+    shadedDraws.fetch_add(pending.shaded,std::memory_order_relaxed);fullDraws.fetch_add(pending.full,std::memory_order_relaxed);unseenDraws.fetch_add(pending.unseen,std::memory_order_relaxed);
     for(int i=0;i<CoverageCount;++i)if(pending.world[i])worldDraws[i].fetch_add(pending.world[i],std::memory_order_relaxed);
     pending={};
 }
@@ -333,7 +370,7 @@ bool Indirect(command_list* cl,indirect_command type,resource,uint64_t,uint32_t,
     const auto reject=s.reject;s.reject=RejectUnknown;Apply(cl,s);Count(s);s.reject=reject;s.dirty=true;return false;
 }
 bool Mesh(command_list* cl,uint32_t,uint32_t,uint32_t){return Indirect(cl,indirect_command::dispatch_mesh,{},0,0,0);}
-void Reset(command_list* cl){auto& s=*Get(cl);s.targets=s.world=s.hasMask=false;s.reject=RejectUnknown;s.w=s.h=0;s.vp={};s.applied=nullptr;s.cached.Reset();s.epoch=s.appliedEpoch=s.pipeline=s.pipelineEpoch=0;s.dirty=true;s.followed=following.Stamp();}
+void Reset(command_list* cl){auto& s=*Get(cl);s.targets=s.world=s.hasMask=s.full=s.iface=s.unseenOnly=false;s.cachedFovea=true;s.reject=RejectUnknown;s.w=s.h=0;s.vp={};s.applied=nullptr;s.cached.Reset();s.epoch=s.appliedEpoch=s.pipeline=s.pipelineEpoch=0;s.dirty=true;s.followed=following.Stamp();}
 void Destroy(command_list* cl){
     uint64_t ptr=0;cl->get_private_data(reinterpret_cast<const uint8_t*>(&stateId),&ptr);
     cl->set_private_data(reinterpret_cast<const uint8_t*>(&stateId),0);
@@ -386,9 +423,19 @@ void BeginEye(int e,float cx,float cy,bool tracked){following.EyePass();eye=e;ce
 void EndWorld(){if(worldDrawing.exchange(false))++maskEpoch;}
 void Suspend(command_list* cl){auto& s=*Get(cl);s.targets=false;Apply(cl,s);}
 Stats TakeStats(){
-    Stats s{shadedDraws.exchange(0),fullDraws.exchange(0)};
+    Stats s{shadedDraws.exchange(0),fullDraws.exchange(0)};s.unseenOnly=unseenDraws.exchange(0);
     for(int i=0;i<CoverageCount;++i)s.world[i]=worldDraws[i].exchange(0);
     return s;
+}
+void ConfigureUnseen(bool on){
+    if(unseenOn.exchange(on)!=on){++maskEpoch;Say(on?"Frame foveation: unseen parts of each eye at the coarsest rate in every eye-sized pass ([render] unseen_rate=1)":"Frame foveation: unseen parts drawn as before ([render] unseen_rate=0)");}
+}
+// Quantized to 1/1024 so a runtime FOV that wobbles in its last bits does not make a new mask each frame.
+void SetVisible(int e,float x0,float y0,float x1,float y1){
+    const auto q=[](float v){return std::round(std::clamp(v,0.f,1.f)*1024.f)/1024.f;};
+    const Visible v{q(x0),q(y0),q(x1),q(y1)};
+    std::lock_guard lock(maskLock);
+    if(!Same(visible[e&1],v)){visible[e&1]=v;++maskEpoch;}
 }
 bool Available(){return ready.load();}
 bool Counting(){return following.On();}

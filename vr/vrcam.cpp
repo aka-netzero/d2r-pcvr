@@ -1244,6 +1244,8 @@ void LoadSettings() {
     framevr::ConfigureFrameGenerationLateWait(IniB(L"render",L"frame_generation_late_wait",true));
     // Local (2026-12-18), off unless set: the same late wait on plain SteamVR (steamvr/late_wait.h Ask::always).
     framevr::ConfigureLateWait(IniB(L"render",L"late_wait",false));
+    // Local (2026-12-18), off unless set: the never-shown part of each eye at the coarsest rate (steamvr/foveation_math.h Unseen).
+    framevr::ConfigureUnseen(IniB(L"render",L"unseen_rate",false),IniF(L"render",L"unseen_margin",.04f));
     // Off unless set: OFXR Bridge's own flight log (steamvr/frame_generation.h ProfileSettings), to see inside it.
     framevr::ConfigureFrameGenerationBridgeLog(IniB(L"render",L"frame_generation_bridge_log",false));
     framevr::ConfigureTurnsFromDrawnEye(IniB(L"stereo",L"turns_from_drawn_eye",true));
@@ -12780,7 +12782,7 @@ void OnReshadePresent(reshade::api::effect_runtime* rt) {
 #ifdef D2RVR_NATIVE_OPENXR
         const auto f=framevr::foveation::TakeStats();
         if(framevr::foveation::Counting()||f.shadedDraws||f.fullDraws)
-            LogF("Frame foveation: %u reduced-shading draws, %u full-quality draws in sample",f.shadedDraws,f.fullDraws);
+            LogF("Frame foveation: %u reduced-shading draws, %u full-quality draws in sample; %u of the reduced only where unseen",f.shadedDraws,f.fullDraws,f.unseenOnly);
         else LogF("Frame foveation: off; draws not counted");
         namespace fv=framevr::foveation;
         uint64_t worldDraws=0;for(const auto n:f.world)worldDraws+=n;
