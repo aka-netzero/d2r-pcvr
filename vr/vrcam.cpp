@@ -117,7 +117,8 @@ namespace hud { void SetWorkspaceBand(float top, float bottom); void SetBoardCle
 #include "thread_stats.h"
 #include "draw_sampler_capture.h"   // [debug] draw_sampler: where the draw thread's time goes
 #include "game_patches.h"           // [game_patches]: small changes to the game's render code, between frames
-#include "render_task_hooks.h"      // ... and its render task times: hooks put in by the first capture
+#include "render_task_hooks.h"
+#include "../steamvr/split_record.h"   // local: [render] split_record      // ... and its render task times: hooks put in by the first capture
 #endif
 #include "sigscan.h"
 #include "mat4.h"
@@ -1224,6 +1225,19 @@ void LoadSettings() {
     framevr::ConfigureSymmetricProjection(IniB(L"render",L"symmetric_projection",true));
     framevr::ConfigureSteadyPlaces(IniB(L"render",L"steady_places",true));
     framevr::ConfigureAsyncSubmit(IniB(L"render",L"async_submit",true));   // local (2026-12-18): xrEndFrame on its own thread
+    {   // local (2026-12-18): [render] split_record - the named render tasks' lists recorded on several threads (steamvr/split_record.h)
+        wchar_t tasksW[256];
+        GetPrivateProfileStringW(L"render",L"split_record_tasks",L"Depth Pass|Forward Pass",tasksW,256,g_iniPath);
+        std::string tasks;for(const wchar_t* ch=tasksW;*ch;++ch)tasks+=*ch>=0x20&&*ch<0x7F?char(*ch):'?';
+        const bool on=IniB(L"render",L"split_record",false)&&!IniB(L"stereo",L"replay",false);   // (Replay hooks the queue itself)
+        splitrec::Configure(on,int(IniF(L"render",L"split_pieces",4)),tasks.c_str(),Log);
+        static bool hooking=false;
+        if(on&&!hooking) {   // the task names come from the hooks on the game's task runner
+            hooking=true;taskgpu::TrackTasks();
+            if(!rendertasks::Install().empty())
+                std::thread([]{for(int i=0;i<1200;++i){Sleep(500);if(rendertasks::Install().empty()){Log("Frame split record: render task hooks in");break;}}}).detach();
+        }
+    }
     framevr::ConfigureFrameGeneration(IniF(L"render",L"frame_generation",0),IniF(L"render",L"frame_generation_preset",1),IniF(L"render",L"frame_generation_scale",2));
     // A trial, off unless set (steamvr/late_wait.h): with frame generation making frames on SteamVR, the pair's xrWaitFrame after its first eye's draw.
     framevr::ConfigureFrameGenerationLateWait(IniB(L"render",L"frame_generation_late_wait",true));
