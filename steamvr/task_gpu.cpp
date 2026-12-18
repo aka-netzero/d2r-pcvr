@@ -313,7 +313,7 @@ void Report(uint32_t pairs) {
 // GPU not running work it already had (SteamVR or another process on the GPU, a fence wait). Pairs are cut at the GPU
 // start of each pair's first game list; offsets are ms from there.
 constexpr int ModKinds = 4;
-const char* const ModNames[ModKinds] = {"mod: eye copy + overlays", "mod: interface copy", "mod: map copy", "mod: panel uploads"};
+const char* const ModNames[ModKinds + 1] = {"mod: eye copy + overlays", "mod: interface copy", "mod: map copy", "mod: panel uploads", "mod: ReShade effect (D2R_DepthFog)"};
 namespace timeline {
 struct Rec { uint32_t pair; int8_t eye, task, queue; uint64_t a, b; int64_t submit; };
 struct Mark { uint32_t pair; int kind; int64_t qpc; };
@@ -487,6 +487,124 @@ void Report() {
     }
 }
 }  // namespace timeline
+
+// --- The mod's ReShade effect, pass by pass ([debug] task_gpu; local, 2026-12-18) ------------------------------------
+// ReShade draws its effects (D2R_DepthFog.fx) on its own list, without the add-on draw events, so the timeline saw them
+// only as a gap before each eye's copy. Between reshade_begin_effects and reshade_finish_effects, a timestamp follows
+// each of that list's draws and dispatches (hooks on the native list's DrawInstanced and Dispatch, a pointer compare
+// for every other list): one per pass. A pass is told by its index and vertex count (3: full screen).
+namespace fxpass {
+constexpr uint32_t Rings = 16, PerRing = 96;
+ComPtr<ID3D12QueryHeap> heap; ComPtr<ID3D12Resource> readback;
+std::atomic<ID3D12GraphicsCommandList*> list{nullptr};
+struct Ring { std::atomic<uint32_t> state{0}; uint32_t pair = 0, n = 0; int eye = 0; uint32_t what[PerRing] = {}; };   // what: vertex count, or 0x80000000|groups
+Ring rings[Rings]; uint32_t cur = UINT32_MAX, nextRing = 0;
+std::atomic<bool> hooked{false}, failed{false};
+using DrawFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
+using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+DrawFn origDraw = nullptr; DispatchFn origDispatch = nullptr;
+struct Agg { double ms = 0; uint32_t n = 0; uint32_t what = 0; };
+std::map<std::pair<uint32_t, uint32_t>, Agg> sums;   // (passes in the run, index) -> time
+double totalMs[2] = {}; uint32_t runs[2] = {}; std::map<uint32_t, uint32_t> runLengths;
+void Stamp(ID3D12GraphicsCommandList* self, uint32_t what) {
+    if (cur == UINT32_MAX) return;
+    Ring& r = rings[cur];
+    if (r.n >= PerRing) return;
+    r.what[r.n - 1] = what;
+    self->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, cur * PerRing + r.n); ++r.n;
+}
+void STDMETHODCALLTYPE HDraw(ID3D12GraphicsCommandList* self, UINT vc, UINT ic, UINT sv, UINT si) {
+    origDraw(self, vc, ic, sv, si);
+    if (self == list.load(std::memory_order_relaxed)) Stamp(self, vc);
+}
+void STDMETHODCALLTYPE HDispatch(ID3D12GraphicsCommandList* self, UINT x, UINT y, UINT z) {
+    origDispatch(self, x, y, z);
+    if (self == list.load(std::memory_order_relaxed)) Stamp(self, 0x80000000u | std::min<uint32_t>(x * y * z, 0x7fffffffu));
+}
+bool Setup(ID3D12GraphicsCommandList* l) {
+    if (hooked.load()) return true;
+    if (failed.load()) return false;
+    ComPtr<ID3D12Device> device;
+    bool ok = SUCCEEDED(l->GetDevice(IID_PPV_ARGS(&device)));
+    D3D12_QUERY_HEAP_DESC q{}; q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count = Rings * PerRing;
+    if (ok) ok = SUCCEEDED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&heap)));
+    if (ok) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{}; rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = Rings * PerRing * sizeof(uint64_t);
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ok = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+    }
+    if (ok) {   // IUnknown 3, ID3D12Object 4, GetDevice, GetType, Close, Reset, ClearState, then DrawInstanced 12, DrawIndexedInstanced 13, Dispatch 14
+        void** table = *reinterpret_cast<void***>(l);
+        ok = MH_CreateHook(table[12], reinterpret_cast<void*>(&HDraw), reinterpret_cast<void**>(&origDraw)) == MH_OK &&
+             MH_CreateHook(table[14], reinterpret_cast<void*>(&HDispatch), reinterpret_cast<void**>(&origDispatch)) == MH_OK &&
+             MH_EnableHook(table[12]) == MH_OK && MH_EnableHook(table[14]) == MH_OK;
+    }
+    if (!ok) { failed = true; Say("Frame task GPU effect: could not time the ReShade effect's passes (hooks or query heap); the effect is timed as a whole only by the timeline's gaps"); return false; }
+    hooked = true; Say("Frame task GPU effect: the ReShade effect's passes are timed in each capture");
+    return true;
+}
+void Begin(ID3D12GraphicsCommandList* l, uint32_t pair, int eye) {
+    if (!l || !Setup(l)) return;
+    const uint32_t k = nextRing++ % Rings;
+    uint32_t expected = 0;
+    if (!rings[k].state.compare_exchange_strong(expected, 1)) return;   // still being read: this run untimed
+    Ring& r = rings[k]; r.pair = pair; r.eye = eye & 1; r.n = 1;
+    l->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, k * PerRing);
+    cur = k; list.store(l);
+}
+void End(ID3D12GraphicsCommandList* l) {
+    if (cur == UINT32_MAX || list.load() != l) return;
+    list.store(nullptr);
+    Ring& r = rings[cur];
+    l->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, cur * PerRing, r.n, readback.Get(), uint64_t(cur) * PerRing * sizeof(uint64_t));
+    r.state.store(2); cur = UINT32_MAX;
+}
+void Harvest(uint32_t now, bool all) {
+    if (!hooked.load()) return;
+    for (uint32_t k = 0; k < Rings; ++k) {
+        Ring& r = rings[k];
+        const uint32_t st = r.state.load();
+        if (st == 1 && now - r.pair > 4 * Lag && k != cur) { r.state.store(0); continue; }
+        if (st != 2 || (!all && now - r.pair < Lag)) continue;
+        void* p = nullptr; const SIZE_T at = SIZE_T(k) * PerRing * sizeof(uint64_t); D3D12_RANGE range{at, at + r.n * sizeof(uint64_t)}, none{0, 0};
+        if (SUCCEEDED(readback->Map(0, &range, &p)) && p) {
+            const uint64_t* s = static_cast<const uint64_t*>(p) + size_t(k) * PerRing;
+            bool good = r.n >= 2 && s[0];
+            for (uint32_t i = 1; good && i < r.n; ++i) good = s[i] >= s[i - 1];
+            if (good && double(s[r.n - 1] - s[0]) * msPerTick < 100) {
+                const uint32_t passes = r.n - 1;
+                ++runLengths[passes]; ++runs[r.eye]; totalMs[r.eye] += double(s[r.n - 1] - s[0]) * msPerTick;
+                for (uint32_t i = 1; i < r.n; ++i) { Agg& a = sums[{passes, i - 1}]; a.ms += double(s[i] - s[i - 1]) * msPerTick; ++a.n; a.what = r.what[i - 1]; }
+                std::lock_guard lock(timeline::mx);
+                timeline::recs.push_back({r.pair, int8_t(r.eye), int8_t(ModFirst + 4), 0, s[0], s[r.n - 1], 0});
+            }
+            readback->Unmap(0, &none);
+        }
+        r.state.store(0);
+    }
+}
+void Reset() { sums.clear(); runLengths.clear(); totalMs[0] = totalMs[1] = 0; runs[0] = runs[1] = 0; }
+void Report(uint32_t pairs) {
+    if (!pairs) return;
+    char line[300];
+    if (!runs[0] && !runs[1]) { Say("Frame task GPU effect: no ReShade effect runs timed (headset off, effect off, or hooks refused)"); return; }
+    std::snprintf(line, sizeof line, "Frame task GPU effect: the ReShade effect a pair: left %.3f ms (%u runs), right %.3f ms (%u runs); ms a pair below are both eyes, in the pairs captured",
+                  runs[0] ? totalMs[0] / runs[0] : 0, runs[0], runs[1] ? totalMs[1] / runs[1] : 0, runs[1]);
+    Say(line);
+    for (const auto& [len, n] : runLengths) {
+        if (n < 10) continue;
+        std::snprintf(line, sizeof line, "Frame task GPU effect: runs of %u passes: %u", len, n); Say(line);
+        for (uint32_t i = 0; i < len; ++i) {
+            const auto it = sums.find({len, i}); if (it == sums.end()) continue;
+            const Agg& a = it->second;
+            std::snprintf(line, sizeof line, "Frame task GPU effect: %2u passes | pass %2u | %6.3f ms a run | %s %u", len, i, a.ms / a.n,
+                          (a.what & 0x80000000u) ? "dispatch, groups" : "draw, vertices", a.what & 0x7fffffffu);
+            Say(line);
+        }
+    }
+}
+}  // namespace fxpass
 
 bool Setup(ID3D12GraphicsCommandList* list) {
     if (ready.load()) return true;
@@ -907,6 +1025,12 @@ void Register(void (*log)(const char*)) {
         reshade::register_event<reshade::addon_event::clear_render_target_view>(&OnClearColor);
         reshade::register_event<reshade::addon_event::copy_resource>(&OnCopy);
         reshade::register_event<reshade::addon_event::init_pipeline>(&steps::OnInitPipeline);
+        reshade::register_event<reshade::addon_event::reshade_begin_effects>(+[](effect_runtime*, command_list* cl, resource_view, resource_view) {
+            if (active.load(std::memory_order_relaxed) && cl && cl->get_native()) fxpass::Begin(reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native()), pairNow.load(), lastEye.load());
+        });
+        reshade::register_event<reshade::addon_event::reshade_finish_effects>(+[](effect_runtime*, command_list* cl, resource_view, resource_view) {
+            if (cl && cl->get_native()) fxpass::End(reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native()));
+        });
     });
     // The settings may have been read before there was a log to say so.
     if (steps::wanted.load()) Say(steps::dump.load() ? "Frame task GPU steps: on ([debug] task_gpu_steps=1), shaders to logs\\shaders" : "Frame task GPU steps: on ([debug] task_gpu_steps=1)");
@@ -919,7 +1043,8 @@ void Request(unsigned request, unsigned pairs) {
     std::memset(sumMs, 0, sizeof sumMs); std::memset(lists, 0, sizeof lists);
     for (auto& v : spans) v.clear();
     carry::Reset(); steps::Reset(); timeline::Reset();
-    for (int k = 0; k < ModKinds; ++k) std::snprintf(names[ModFirst + k], sizeof names[0], "%s", ModNames[k]);
+    fxpass::Reset();
+    for (int k = 0; k <= ModKinds; ++k) std::snprintf(names[ModFirst + k], sizeof names[0], "%s", ModNames[k]);
     std::strcpy(names[OutsideTasks], "(eye pass, outside the render tasks)");
     std::strcpy(names[BetweenPasses], "(outside the eye passes, after this eye)");
     pairsCaptured = 0; dropped = 0; remaining = pairs ? pairs : 360; drain = 0;
@@ -981,13 +1106,14 @@ void SetEye(int eye) noexcept {
 }
 void EndPair() noexcept {
     pairNow.fetch_add(1);
+    if (active.load() || drain.load()) fxpass::Harvest(pairNow.load(), false);
     if (active.load()) {
         Harvest(false);
         if (ready.load()) ++pairsCaptured;
         if (ready.load() && remaining && !--remaining) { active = false; drain = Lag + 2; }
     } else if (drain) {
         Harvest(false);
-        if (!--drain) { Harvest(true); Report(); timeline::Report(); if (steps::wanted.load()) steps::Report(pairsCaptured); carry::Report(); }
+        if (!--drain) { Harvest(true); fxpass::Harvest(pairNow.load(), true); Report(); fxpass::Report(pairsCaptured); timeline::Report(); if (steps::wanted.load()) steps::Report(pairsCaptured); carry::Report(); }
     }
 }
 
