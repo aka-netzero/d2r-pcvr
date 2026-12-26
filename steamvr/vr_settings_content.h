@@ -403,6 +403,16 @@ inline constexpr Option ButtonNamesOptions[]={
     {3,"Steam Frame","Steam Frame names, whatever is detected."},
     {4,"Generic","Plain names that fit any controller."},
 };
+inline constexpr Option RightBumperOptions[]={
+    {0,"Off","The right bumper does nothing."},
+    {1,"Grip + A","The bumper casts the grip + A skill; A casts its plain skill, gripped or not."},
+    {2,"Grip + B","The bumper casts the grip + B skill; B casts its plain skill, gripped or not."},
+};
+inline constexpr Option LeftBumperOptions[]={
+    {0,"Off","The left bumper does nothing."},
+    {1,"Grip + Down","The bumper casts the grip + D-pad Down skill; Down casts its plain skill, gripped or not."},
+    {2,"Grip + Up","The bumper casts the grip + D-pad Up skill; Up casts its plain skill, gripped or not."},
+};
 inline constexpr Option StereoOptions[]={
     {0,"Both","Each frame drawn twice, once per eye. True 3D, the most work."},
     {1,"One by turns","One eye a frame, taking turns. About half the work; fast monsters can look doubled."},
@@ -669,6 +679,14 @@ inline constexpr Override Overrides[]={
     {.id="interactions.controller_labels",.page=View::Hands,.section="Hands and buttons",.kind=RowKind::Choice,.label="Button names",
      .help="Which controller's button names appear in help and menus. Only the names change, not what the buttons do.",
      FRAMEVR_OPTIONS(ButtonNamesOptions)},
+    // Steam Frame bumpers (controllers::Bumper), shown with a Frame controller in that hand (RowShown). About the
+    // real controllers, so never mirrored (PhysicalSides). [interactions] right_bumper, left_bumper.
+    {.id="interactions.right_bumper",.page=View::Hands,.section="Hands and buttons",.kind=RowKind::Choice,.label="Right bumper",
+     .help="The right bumper takes the place of a grip combination: one press casts that skill. The wheel then names the slot Bumper.",
+     FRAMEVR_OPTIONS(RightBumperOptions)},
+    {.id="interactions.left_bumper",.page=View::Hands,.section="Hands and buttons",.kind=RowKind::Choice,.label="Left bumper",
+     .help="The left bumper takes the place of a grip combination: one press casts that skill. The wheel then names the slot Bumper.",
+     FRAMEVR_OPTIONS(LeftBumperOptions)},
     // Vibration: Strength
     {.id="haptics.strength",.page=View::Vibration,.section="Strength",.kind=RowKind::Slider,.label="Overall vibration",
      .help="Scales every kind of vibration below on both controllers. 100% is normal; Off stops all vibration.",
@@ -1347,10 +1365,10 @@ inline MenuData BuildMenu(const Override* overrides,size_t overrideCount,const P
     return m;
 }
 // Left-handed play (hand_text.h): a menu's words mirrored, once. Every row but the ones about the physical
-// hands themselves (Left-handed, Sticks stay right-handed): its label, help, warnings,
+// hands themselves (Left-handed, Sticks stay right-handed, the bumpers): its label, help, warnings,
 // the word beside it, its options and their hints, its value names; the presets' names and blurbs.
 // sticks false: Sticks stay right-handed, the sticks' names kept (handtext::Mirror).
-constexpr bool PhysicalSides(Key key){return key==LeftHanded||key==LeftHandedSticks;}
+constexpr bool PhysicalSides(Key key){return key==LeftHanded||key==LeftHandedSticks||key==RightBumper||key==LeftBumper;}
 inline MenuData MirroredMenu(const MenuData& written,bool sticks=true){
     MenuData menu=written;
     const auto M=[sticks](const char* text){return handtext::M(text,sticks);};

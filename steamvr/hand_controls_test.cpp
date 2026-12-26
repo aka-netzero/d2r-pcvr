@@ -73,5 +73,29 @@ int main(){
         assert(map.Physical(s.out.hand)==controller);   // and what it casts comes back to the controller that pressed
     }
     assert(skills::TriggerSlot(handrole::Map{true}.Role(1))==skills::TriggerSlot(0));   // the left trigger is the main trigger
-    puts("Hand controls: ten bindings, two toggle wheels, opposite-hand ownership, grip/release, lifecycle gates and left-handed roles passed");
+    // A bumper in place of grip + face button: one press casts that slot, gripped or not, and the face button
+    // it replaces casts its plain slot, gripped or not. The other face button keeps its grip layer.
+    for(int h=0;h<2;++h)for(int which=1;which<=2;++which)for(const float grip:{0.f,1.f}){
+        const int slot=skills::HandSlot(h,which+2);
+        Sim s;s.in.bumperFor[h]=which;s.in.grip[h]=grip;s.Step(2);
+        s.in.bumper[h]=true;s.Step();assert(s.out.slot==slot&&s.out.hand==h);
+        s.in.grip[h]=1-grip;s.Step(3);assert(s.out.slot==slot);   // the grip is not the bumper's
+        s.in.bumper[h]=false;s.Step();assert(s.out.slot==-1);
+        s.in.grip[h]=grip;s.Step();
+        s.in.face[h][which-1]=true;s.Step();assert(s.out.slot==skills::HandSlot(h,which));
+        s.in.grip[h]=1-grip;s.Step(3);assert(s.out.slot==skills::HandSlot(h,which));
+        s.in.face[h][which-1]=false;s.in.grip[h]=grip;s.Step();
+        s.in.face[h][2-which]=true;s.Step();assert(s.out.slot==skills::HandSlot(h,(3-which)+(grip>0?2:0)));
+        s.in.face[h][2-which]=false;s.Step();
+        // A physical hand spell on the slot is the bumper's too; a held bumper needs a new press after a menu.
+        s.in.independentSlots=1u<<slot;s.in.bumper[h]=true;s.Step();assert(s.out.spells[h]==slot&&s.out.slot==-1);
+        s.in.active=false;s.Step();s.in.active=true;s.Step(4);assert(s.out.spells[h]==-1);
+        s.in.bumper[h]=false;s.Step();s.in.bumper[h]=true;s.Step();assert(s.out.spells[h]==slot);
+        assert(skills::ButtonDown(s.in,h,which+2)&&!skills::ButtonDown(s.in,h,which)&&!skills::ButtonDown(s.in,h,5-which));
+        assert(skills::QuiverFace(s.in,[](int){return 1;}).slot==slot);
+    }
+    {   // Off: a bumper does nothing
+        Sim s;s.in.bumper[0]=s.in.bumper[1]=true;s.Step(3);assert(s.out.slot==-1&&skills::QuiverFace(s.in,[](int){return 1;}).slot==-1);
+    }
+    puts("Hand controls: ten bindings, two toggle wheels, opposite-hand ownership, grip/release, lifecycle gates, bumpers and left-handed roles passed");
 }

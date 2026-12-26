@@ -17,9 +17,9 @@ constexpr int HelpResetPage=HelpPerformance+1,HelpUndoReset=HelpPerformance+2,He
               MaxPresets=8,HelpGroupFirst=HelpPresetFirst+MaxPresets,HelpLast=HelpGroupFirst+MaxRailGroups-1;
 // Close asks before it drops a draft (main's Close discarded it).
 inline constexpr const char* CloseAsksHelp="Back to the game. If some changes are not applied, Close asks first. Right B does the same as Close.";
-// Left-handed play (hand_text.h): the rows about the physical hands themselves, Left-handed's own and Sticks
-// stay right-handed's, read the same either way.
-constexpr bool PhysicalSides(int id){return id==LeftHanded||id==LeftHandedSticks;}
+// Left-handed play (hand_text.h): the rows about the physical hands themselves, Left-handed's own, Sticks
+// stay right-handed's and the bumpers', read the same either way.
+constexpr bool PhysicalSides(int id){return id==LeftHanded||id==LeftHandedSticks||id==RightBumper||id==LeftBumper;}
 // As written, for a right-handed player (HelpTitle and HelpText below show them).
 inline const char* WrittenHelpTitle(int id) {
     if(id>=0&&id<Count)return Definitions[id].label;
@@ -57,6 +57,8 @@ inline const char* WrittenHelpText(int id) {
         case BodyCalibration:return "Stores your measured standing height and controller span. Use Calibrate body to repeat the guided measurement; updating the mod preserves it.";
         case SkillGestures:return "Lets compatible assigned trigger skills power physical actions: Smite with a shield bash, arrow skills with bow release, and melee skills such as Bash, Charged Strike or Maul with a landed strike. The skill must be learned and available. Off, every swing is a basic attack.";
         case ControllerLabels:return "Which controller's button names appear in help and menus. This changes labels, not button bindings.";
+        case RightBumper:return "Steam Frame controllers only. The right bumper casts the skill assigned to right grip + A or right grip + B with one press, and the wheels name that slot Bumper. The assigned skill stays. The button it replaces then casts its plain skill whether you grip or not. In game menus the bumper does nothing.";
+        case LeftBumper:return "Steam Frame controllers only. The left bumper casts the skill assigned to left grip + D-pad Down or left grip + D-pad Up with one press, and the wheels name that slot Bumper. The assigned skill stays. The button it replaces then casts its plain skill whether you grip or not. In game menus the bumper does nothing.";
         case WeaponSkillIndicators:return "Shows the assigned skill's icon and name beside each weapon. Turn this Off for a clearer view. This describes the assigned skill, not buffs currently affecting your character.";
         case PlanarSpellAim:return "Off lets supported straight hand spells aim up or down. On keeps those shots level with the ground. Ground-based spells such as Charged Bolt keep their native path.";
         case ProjectileAimAssist:return "Help for aiming supported hand spells. Bows and crossbows are always aimed by you alone.";

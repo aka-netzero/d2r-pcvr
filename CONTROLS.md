@@ -51,6 +51,16 @@ shows B and D-pad Up as the representative controls. See
 [Valve's Frame input documentation](https://partner.steamgames.com/doc/steamhardware/steamframe/input)
 and the [OpenXR controller profiles](https://registry.khronos.org/OpenXR/specs/1.1/html/xrspec.html#interaction-profiles).
 
+**Steam Frame bumpers** do nothing until you choose a job for them. With Frame
+controllers, open **VR SETTINGS > Controls > Hands** and set **Right bumper** to
+**Grip + A** or **Grip + B**, and **Left bumper** to **Grip + Down** or
+**Grip + Up**, then **Apply**. One press of the bumper then casts the skill
+assigned to that combination, and the wheel names the slot **Bumper**. The face
+button it replaces casts its plain skill whether you grip or not. The bumpers do
+nothing in game menus. They are saved as `[interactions] right_bumper` and
+`left_bumper` (0 Off, 1 lower button, 2 upper button). If a bumper does nothing,
+a saved custom SteamVR binding may lack it: reset to the default binding.
+
 The saved override is `[interactions] controller_labels`: 0 Automatic, 1 Quest /
 Touch, 2 Index, 3 Frame, 4 Generic. Missing or invalid values use Automatic.
 

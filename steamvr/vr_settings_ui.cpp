@@ -456,6 +456,11 @@ std::vector<PreviewShot> PreviewShots(){
         Snapshot s;s.values[LeftHanded]=1;s.values[LeftHandedSticks]=1;
         Setup x=base(View::Hands,-1,s);x.in.hover={Kind::Set,LeftHandedSticks,0,0};x.in.card=LeftHandedSticks;add("hands-left-handed-sticks",x);
     }
+    {   // Steam Frame bumpers, a row for each hand that holds a Frame controller: both set, the right one's card open.
+        Snapshot s;s.values[RightBumper]=2;s.values[LeftBumper]=1;
+        Setup x=base(View::Hands,-1,s);Context c=x.m.context;c.rightBumper=c.leftBumper=true;x.m.SetContext(c);
+        x.in.hover={Kind::Set,RightBumper,0,2};x.in.card=RightBumper;add("hands-bumpers",x);
+    }
     {   // main's number pairs as side halves: Distance fog | Fog distance (shown while the fog is on), its list
         // of steps open; Scenery distance | Big objects, its list open with 300 pointed.
         Snapshot s;s.values[Fog]=1;s.values[FogDistance]=700;

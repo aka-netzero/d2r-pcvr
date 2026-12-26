@@ -42,11 +42,19 @@ inline const char* FacePath(Layout layout,int hand,bool secondary) {
     if(layout==Layout::Touch&&hand)return secondary?"y/click":"x/click";
     return secondary?"b/click":"a/click";
 }
+// A Steam Frame controller's bumper (VR Settings > Right bumper, Left bumper): Off, or the button of the
+// grip + face pair it stands in for. That face button then casts its plain skill with the grip held too.
+enum class Bumper { Off, Primary, Secondary };
+// Only a Frame controller has one: another controller keeps its grip layer whatever is saved.
+inline Bumper BumperFor(Layout detected,float setting) {
+    return detected!=Layout::Frame?Bumper::Off:setting==1?Bumper::Primary:setting==2?Bumper::Secondary:Bumper::Off;
+}
 struct Labels {
     std::array<Layout,2> hands{}; // Right, left (same order as XR actions): physical.
     // Left-handed play (hand_role.h): the main hand (slots 0-3 and 8; hand 0 below) is the left controller,
     // the off hand the right one, so a slot is named by the controller and the button that cast it.
     bool leftMain=false;
+    std::array<Bumper,2> bumper{};   // physical, as hands: what each bumper stands in for
     bool operator==(const Labels&) const=default;
     int Physical(int hand)const {return leftMain?1-hand:hand;}
     // hand: 0 the main hand, 1 the off hand (the right and the left unless leftMain).
@@ -56,6 +64,7 @@ struct Labels {
         const int side=Physical(hand);
         const auto face=Face(hands[side],side,button==2||button==4);
         if(hands[side]==Layout::Motion)return face;
+        if(button>=3&&int(bumper[side])==button-2)return "Bumper";
         return std::string(button>=3?"Grip + ":"")+face;
     }
     std::string Slot(int slot)const {

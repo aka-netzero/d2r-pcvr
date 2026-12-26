@@ -28,6 +28,11 @@ inline const char* PageReason(View v,const Values& values){
 }
 // The guide's button names: Button names' choice.
 inline controllers::Choice ButtonNames(const Values& v){return controllers::Choice(int(v[ControllerLabels]));}
+// The Steam Frame bumpers, by physical hand: for the guide, the wheels and the input alike. detected: the
+// controllers held, not the Button names choice.
+inline std::array<controllers::Bumper,2> Bumpers(const Values& v,const controllers::Labels& detected){
+    return {controllers::BumperFor(detected.hands[0],v[RightBumper]),controllers::BumperFor(detected.hands[1],v[LeftBumper])};
+}
 // Skills go to the aimed monster: a class without bow skills sees Off / On,
 // which flips only the spell bit and keeps a saved bow-skills bit (LockStep).
 inline bool SpellsOnly(Key k,const Context& c){return k==SpellLock&&!BowSkillClass(c);}

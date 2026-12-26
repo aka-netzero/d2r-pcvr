@@ -11,7 +11,7 @@ inline constexpr const char* Profiles[]={"/interaction_profiles/valve/index_cont
     "/interaction_profiles/microsoft/motion_controller",FrameProfile};
 // Which action a suggested path goes to. Haptic is that hand's own vibration output (haptic_actions.h);
 // the others are one action each, made with both hands as subaction paths.
-enum class Bind { Haptic, Grip, Stick, StickClick, Trigger, Aim, Squeeze, Primary, Secondary, Menu };
+enum class Bind { Haptic, Grip, Stick, StickClick, Trigger, Aim, Squeeze, Primary, Secondary, Menu, Bumper };
 struct Suggestion { Bind action; int hand; std::string path; };   // hand: 0 right, 1 left (physical)
 // Every binding suggested for one profile. xrSuggestInteractionProfileBindings refuses the whole
 // list when one path is not the profile's, and both hands' vibration goes with it, so each path
@@ -32,6 +32,7 @@ inline std::vector<Suggestion> Suggestions(std::string_view profile) {
             add(Bind::Primary,FacePath(layout,hand,false));
             add(Bind::Secondary,FacePath(layout,hand,true));
         }
+        if(frame)add(Bind::Bumper,"bumper/click");   // VR Settings > Right bumper, Left bumper
         if(frame)add(Bind::Menu,hand==1?"view/click":"menu/click");
         else if((touch&&hand==1)||(!index&&!touch))add(Bind::Menu,"menu/click");
     }

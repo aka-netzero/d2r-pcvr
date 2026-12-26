@@ -91,6 +91,8 @@ static const GoldenRow Golden[]={
     {"interactions.left_handed_sticks_right",View::Hands,0,content::RowKind::Toggle,"Sticks stay right-handed",0,0},   // under it, shown while it is on
     {"gameplay.run_walk_toggle",View::Hands,0,content::RowKind::Toggle,"Stick toggle",0,0},   // a row of its own
     {"interactions.controller_labels",View::Hands,0,content::RowKind::Choice,"Button names",5,0},
+    {"interactions.right_bumper",View::Hands,0,content::RowKind::Choice,"Right bumper",3,0},   // Steam Frame, shown with one in that hand
+    {"interactions.left_bumper",View::Hands,0,content::RowKind::Choice,"Left bumper",3,0},
     {"haptics.strength",View::Vibration,0,content::RowKind::Slider,"Overall vibration",0,1},
     {"haptics.melee",View::Vibration,0,content::RowKind::Slider,"Melee hits",0,1},
     {"haptics.short_melee",View::Vibration,0,content::RowKind::Toggle,"Short melee taps",0,0},
@@ -310,7 +312,7 @@ int main(int argc,char** argv){
     }
     // ---- the map: no row lost, none left to More, the names and the owner's pairs ----
     {
-        Check(tables.rowCount==172,"existing settings, expanded loot beam controls, the three Diagnostics switches, the hit direction glow, the death cam and weapon stains");
+        Check(tables.rowCount==174,"existing settings, expanded loot beam controls, the three Diagnostics switches, the hit direction glow, the death cam and weapon stains");
         for(size_t i=0;i<tables.rowCount;++i)Check(!tables.rows[i].fallback&&tables.rows[i].page!=View::More,std::string("every setting has its page: ")+tables.rows[i].label);
         Check(content::Menu().report.empty(),"the tidy report is empty");
         struct Want {content::Group group;const char* name;std::vector<const char*> pages;};
@@ -1272,7 +1274,7 @@ int main(int argc,char** argv){
     // left-handed panels pass the same geometry checks: no label, chip, hint or card outgrows its place.
     {
         using framevr::handtext::Mirror;
-        const auto physical=[](int id){return id==LeftHanded||id==LeftHandedSticks;};
+        const auto physical=[](int id){return id==LeftHanded||id==LeftHandedSticks||id==RightBumper||id==LeftBumper;};
         int compared=0,changed=0,panels=0;
         std::vector<std::string> sides;
         // sticks false: Sticks stay right-handed (hand_role.h Sticks), the sticks' names kept (handtext::Mirror)

@@ -31,7 +31,7 @@ static void SuggestedBindings() {
     const Set wmr=both({"menu/click","squeeze/click","trigger/value","thumbstick","thumbstick/x","thumbstick/y","thumbstick/click",
         "trackpad","trackpad/x","trackpad/y","trackpad/click","trackpad/touch","grip/pose","aim/pose"});
     const Set frame=only(only(both({"grip/pose","thumbstick","thumbstick/click","trigger/value","aim/pose","squeeze/value"}),
-        "right",{"a/click","b/click","menu/click"}),"left",{"dpad_down/click","dpad_up/click","view/click"});
+        "right",{"a/click","b/click","menu/click","bumper/click"}),"left",{"dpad_down/click","dpad_up/click","view/click","bumper/click"});   // Valve's Steam Frame input page
     const std::pair<const char*,const Set*> known[]={{"/interaction_profiles/valve/index_controller",&index},
         {"/interaction_profiles/oculus/touch_controller",&touch},{"/interaction_profiles/microsoft/motion_controller",&wmr},{FrameProfile,&frame}};
     assert(std::size(Profiles)==std::size(known));
@@ -48,7 +48,7 @@ static void SuggestedBindings() {
             assert(output==(s.action==Bind::Haptic));
             if(output)++outputs[s.hand];
             // Boolean actions take clicks; the float trigger and grip take values (the Index's grip its force).
-            if(s.action==Bind::StickClick||s.action==Bind::Primary||s.action==Bind::Secondary||s.action==Bind::Menu)assert(s.path.ends_with("/click"));
+            if(s.action==Bind::StickClick||s.action==Bind::Primary||s.action==Bind::Secondary||s.action==Bind::Menu||s.action==Bind::Bumper)assert(s.path.ends_with("/click"));
             if(s.action==Bind::Trigger)assert(s.path.ends_with("trigger/value"));
             if(s.action==Bind::Squeeze)assert(s.path.ends_with("squeeze/value")||s.path.ends_with("squeeze/force"));
         }
@@ -66,8 +66,8 @@ static void SuggestedBindings() {
     assert(paths("/interaction_profiles/valve/index_controller")==with(common,{r("squeeze/force"),l("squeeze/force"),r("a/click"),r("b/click"),l("a/click"),l("b/click")}));
     assert(paths("/interaction_profiles/oculus/touch_controller")==with(common,{r("squeeze/value"),l("squeeze/value"),r("a/click"),r("b/click"),l("x/click"),l("y/click"),l("menu/click")}));
     assert(paths("/interaction_profiles/microsoft/motion_controller")==with(common,{r("menu/click"),l("menu/click")}));
-    assert(paths(FrameProfile)==with(common,{r("squeeze/value"),l("squeeze/value"),r("a/click"),r("b/click"),l("dpad_down/click"),l("dpad_up/click"),r("menu/click"),l("view/click")}));
-    assert(Suggestions("/interaction_profiles/valve/index_controller").size()==18&&Suggestions(FrameProfile).size()==20);
+    assert(paths(FrameProfile)==with(common,{r("squeeze/value"),l("squeeze/value"),r("a/click"),r("b/click"),l("dpad_down/click"),l("dpad_up/click"),r("menu/click"),l("view/click"),r("bumper/click"),l("bumper/click")}));
+    assert(Suggestions("/interaction_profiles/valve/index_controller").size()==18&&Suggestions(FrameProfile).size()==22);
 }
 int main(){
     SuggestedBindings();
@@ -114,6 +114,16 @@ int main(){
         assert(mixed.Slot(8)=="Left A"&&mixed.Slot(5)=="Right A"&&mixed.Slot(6)=="Right B");
         assert(!(left==quest)&&interaction::Context(s,o,true,left)!=interaction::Context(s,o,true,quest));   // the wheel repaints
         assert(!Labels{}.leftMain&&Labels{}.Physical(0)==0&&Labels{}.Physical(1)==1);   // off: as before
+    }
+    {   // The Steam Frame's bumpers: the replaced grip slot is named Bumper, on the controller that has it
+        assert(BumperFor(Layout::Frame,1)==Bumper::Primary&&BumperFor(Layout::Frame,2)==Bumper::Secondary);
+        assert(BumperFor(Layout::Frame,0)==Bumper::Off&&BumperFor(Layout::Frame,3)==Bumper::Off&&BumperFor(Layout::Touch,2)==Bumper::Off);
+        auto bumpers=frame;bumpers.bumper={Bumper::Secondary,Bumper::Primary};
+        assert(bumpers.Slot(3)=="Right Bumper"&&bumpers.Slot(7)=="Left Bumper");
+        assert(bumpers.Slot(2)=="Right Grip + A"&&bumpers.Slot(9)=="Left Grip + D-pad Up"&&bumpers.Slot(1)=="Right B"&&bumpers.Slot(5)=="Left D-pad Down");
+        assert(interaction::Context(s,o,true,bumpers)!=interaction::Context(s,o,true,frame));   // the wheel repaints
+        bumpers.leftMain=true;
+        assert(bumpers.Slot(2)=="Left Bumper"&&bumpers.Slot(9)=="Right Bumper"&&bumpers.Slot(3)=="Left Grip + D-pad Up");
     }
     puts("Controller detection, per-hand labels, overrides, bindings, every profile's suggested paths and both vibration outputs, atlas invalidation and left-handed names passed");
 }

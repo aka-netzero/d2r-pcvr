@@ -1806,7 +1806,7 @@ haptics::RumbleLease controllerRumbleLease;
 haptics::Sequencer hapticSequences;      // multi-pulse patterns: surface impacts, the bow's snap (haptic_impact.h)
 haptics::Heartbeat hapticHeart;          // the felt low-life heartbeat (haptic_heartbeat.h)
 heartbeat::Level hapticHeartLevel;double hapticHeartAt=0;
-XrAction primary=XR_NULL_HANDLE, secondary=XR_NULL_HANDLE, stickClick=XR_NULL_HANDLE, menu=XR_NULL_HANDLE;
+XrAction primary=XR_NULL_HANDLE, secondary=XR_NULL_HANDLE, stickClick=XR_NULL_HANDLE, menu=XR_NULL_HANDLE, bumper=XR_NULL_HANDLE;
 XrPath hands[2]{}; // right, left, matching the existing wire format.
 XrSpace handSpaces[2]{};
 math::Vec handVelocity[2]{};bool handVelocityKnown[2]{};
@@ -2437,7 +2437,8 @@ bool SetupActions() {
        !MakeAction(aimPose,"menu_aim",XR_ACTION_TYPE_POSE_INPUT) || !Check(hapticActions.Create(actionSet,pCreateAction),"create hand haptics") ||
        !MakeAction(trigger,"triggers",XR_ACTION_TYPE_FLOAT_INPUT) || !MakeAction(squeeze,"grips",XR_ACTION_TYPE_FLOAT_INPUT) ||
        !MakeAction(primary,"primary",XR_ACTION_TYPE_BOOLEAN_INPUT) || !MakeAction(secondary,"secondary",XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-       !MakeAction(stickClick,"stick_click",XR_ACTION_TYPE_BOOLEAN_INPUT) || !MakeAction(menu,"menu",XR_ACTION_TYPE_BOOLEAN_INPUT)) return false;
+       !MakeAction(stickClick,"stick_click",XR_ACTION_TYPE_BOOLEAN_INPUT) || !MakeAction(menu,"menu",XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+       !MakeAction(bumper,"bumper",XR_ACTION_TYPE_BOOLEAN_INPUT)) return false;
     Say("Frame haptics: separate feedback_right and feedback_left actions; apply and timed stop use each hand's own output");
     // The paths per profile, both hands' vibration outputs included, come from controller_profiles.h,
     // where controller_labels_test checks each against the profile's own list.
@@ -2458,6 +2459,7 @@ bool SetupActions() {
                 case Bind::Primary:action=primary;break;
                 case Bind::Secondary:action=secondary;break;
                 case Bind::Menu:action=menu;break;
+                case Bind::Bumper:action=bumper;break;
             }
             bindings.push_back({action,Path(s.path.c_str())});
         }
@@ -3462,7 +3464,9 @@ void UpdateControllerLabels() {
         if(!retry&&(!profiles[0].empty()||!profiles[1].empty())&&profiles!=hapticProfilesSaid){hapticProfilesSaid=profiles;LogHapticOutputs(profiles);}
         controllerProfilesDirty=retry;
     }
-    controllerLabels=controllers::Resolve(controllers::Choice(int(vrsettings::Read().values[settings::ControllerLabels])),detectedControllers);
+    const auto labelSettings=vrsettings::Read();
+    controllerLabels=controllers::Resolve(controllers::Choice(int(labelSettings.values[settings::ControllerLabels])),detectedControllers);
+    controllerLabels.bumper=settings::hooks::Bumpers(labelSettings.values,detectedControllers);
     controllerLabels.leftMain=handRoles.map.left;   // a slot is named by the controller that casts it
 }
 // A controller's own input, by PHYSICAL hand (0 right, 1 left).
@@ -5303,6 +5307,8 @@ void SettingsPointer(bool grip) {
         context.bow=weapon==D2RVR_TYPE_BOW;context.staff=weapon==D2RVR_TYPE_STAFF;
         context.thrown=weapon==D2RVR_TYPE_JAVELIN||weapon==D2RVR_TYPE_THROWING||gamestate::ThrowingPotionCode(0)||gamestate::ThrowingPotionCode(1);   // a throwing potion's toss is lifted too
         context.eyeTracker=gazeReady&&gazeSpace;   // Aim with your eyes shows only with one
+        context.rightBumper=detectedControllers.hands[0]==controllers::Layout::Frame;   // the bumper rows, a hand each
+        context.leftBumper=detectedControllers.hands[1]==controllers::Layout::Frame;
         settingsModel.SetContext(context);settings::layout::SettleView(settingsModel);
     }
     const auto previousView=settingsModel.view;
@@ -6564,7 +6570,13 @@ void Input() {
     const auto glyphDrawSlots=glyphSettings.ready?glyphcast::DrawSlots(glyphValues[settings::GlyphDraw],glyphValues[settings::GlyphDrawSecond]):std::array<int,2>{-1,-1};
     for(const int slot:glyphDrawSlots)if(slot>=0)handInput.independentSlots&=~(1u<<slot);
     if(crossbowAttack)handInput.independentSlots&=~(1u<<skills::TriggerSlot(0));   // the crossbow's, not a hand spell's
+    for(int h=0;h<2;++h) {   // a Steam Frame bumper in place of a grip + face button, read by physical hand
+        const int side=handRoles.map.Physical(h);
+        handInput.bumperFor[h]=int(controllerLabels.bumper[side]);
+        handInput.bumper[h]=handInput.bumperFor[h]>0&&PhysicalBool(bumper,side);
+    }
     handInput.layout^=uint64_t(handInput.independentSlots)<<48;
+    handInput.layout^=uint64_t(handInput.bumperFor[0]|handInput.bumperFor[1]<<2)<<58;   // a changed choice needs a fresh press
     handInput.active=motionInput.active&&motionInput.tracked[0]&&motionInput.tracked[1]&&handAimTracked[0]&&handAimTracked[1]&&gamestate::LocalPlayer();
     handInput.occupied=interactionOutput.bottle>=0||interactionOutput.owner[0]==interaction::Owner::Holster||interactionOutput.owner[1]==interaction::Owner::Holster;
     const auto lootNow=GetTickCount64(),lootSession=gamestate::LocalPlayer();
@@ -7433,9 +7445,10 @@ void Input() {
     bool cubePickup=false;
     {
         const int left=RoleHand(1),plain=skills::HandSlot(left,1);
+        const bool bumperCast=requested>=0&&requested==skills::BumperSlot(left,handInput.bumperFor[left]);
         const bool chord=quickFresh&&motionInput.active&&!handInput.occupied&&handOutput.wheel<0&&
             cubepickup::Chord(requested,left,quickSnapshot.skills[plain].id,motionInput.grip[left]>.6f,
-                requested>=0&&requested<skills::Count?quickSnapshot.skills[requested].id:-1);
+                requested>=0&&requested<skills::Count?quickSnapshot.skills[requested].id:-1,bumperCast);
         static cubepickup::Press press;
         const bool edge=press.Step(chord);
         if(chord){
@@ -7443,7 +7456,7 @@ void Input() {
                 requested=-1;handOutput.slot=-1;cubePickup=edge; // consume the grip layer; one native cube attempt per press
             }else {
                 if(edge)Say(quickSnapshot.quick.known?"Frame cube pickup: no carried cube; normal pickup":"Frame cube pickup: inventory unavailable; normal pickup");
-                if(requested==skills::HandSlot(left,3))requested=plain;
+                if(!bumperCast&&requested==skills::HandSlot(left,3))requested=plain;
             }
         }
     }
@@ -7972,7 +7985,7 @@ void Input() {
         int button=-1;
         for(int b=0;b<5&&hand>=0;++b)if(skills::HandSlot(hand,b)==glyphDrawSlots[size_t(hand)])button=b;
         // Still down, but no longer the press (a wheel, a grip change, another owner): cancelled, not let go.
-        const bool down=button>=0&&(button==0?handInput.trigger[hand]>.2f:handInput.face[hand][(button-1)%2]);
+        const bool down=button>=0&&skills::ButtonDown(handInput,hand,button);
         glyphcast::StrokeInput in;
         in.time=now;in.held=glyphPressed&&skills::Hand(handOutput.slot)==hand;
         in.tracked=hand>=0&&handAimTracked[hand]&&motionHeadTracked;

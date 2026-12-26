@@ -1070,6 +1070,7 @@ struct Builder {
     }
     int Guide(){
         auto labels=controllers::Resolve(hooks::ButtonNames(m.Get()),in.detected);
+        labels.bumper=hooks::Bumpers(m.Get(),in.detected);
         labels.leftMain=handtext::Left();   // left-handed: the main hand's buttons are the left controller's (controllers::Labels)
         std::vector<const content::GuideLine*> left,right;std::string panels;
         // Sticks stay right-handed: a stick's push is listed under the hand whose controller has it (ColumnOf).

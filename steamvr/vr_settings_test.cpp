@@ -994,7 +994,7 @@ int main(int argc,char** argv){
     {   // Left-handed (#307, hand_role.h): Off by default, experimental, a row of its own, saved alone
         Check(Defaults()[LeftHanded]==0&&std::wstring(Definitions[LeftHanded].section)==L"interactions"&&
               std::wstring(Definitions[LeftHanded].key)==L"left_handed"&&Definitions[LeftHanded].min==0&&Definitions[LeftHanded].max==1&&
-              HelpText(LeftHanded)[0]!=0&&LeftHanded<ChangeMask::Bits&&LeftHanded+1==HeldCollisions&&ControllerMenuSize<AllyHealthBars&&AllyHealthBars+1==DetachedMapPlacement&&GroundMapDistance+1==TeleportSkillAiming&&TeleportSkillAiming+1==LootBeamRuneMin&&LootBeamClassWarlock+1==LootBeamPopularNormal&&LootBeamPopularElite+1==GpuCrashReport&&AdvancedStats+1==HitIndicator&&HitIndicator+1==DeathCamera&&DeathCamera+1==DeathDrain&&DeathDrain+1==DeathSpotlight&&DeathSpotlight+1==WeaponBlood&&WeaponBlood+1==AllyBarStyle&&AllyBarStyle+1==AllyBarScope&&AllyBarScope+1==AllyWristScope&&AllyWristScope+1==WristPortraits&&WristPortraits==Count-1,
+              HelpText(LeftHanded)[0]!=0&&LeftHanded<ChangeMask::Bits&&LeftHanded+1==HeldCollisions&&ControllerMenuSize<AllyHealthBars&&AllyHealthBars+1==DetachedMapPlacement&&GroundMapDistance+1==TeleportSkillAiming&&TeleportSkillAiming+1==LootBeamRuneMin&&LootBeamClassWarlock+1==LootBeamPopularNormal&&LootBeamPopularElite+1==GpuCrashReport&&AdvancedStats+1==HitIndicator&&HitIndicator+1==DeathCamera&&DeathCamera+1==DeathDrain&&DeathDrain+1==DeathSpotlight&&DeathSpotlight+1==WeaponBlood&&WeaponBlood+1==AllyBarStyle&&AllyBarStyle+1==AllyBarScope&&AllyBarScope+1==AllyWristScope&&AllyWristScope+1==WristPortraits&&WristPortraits+1==RightBumper&&RightBumper+1==LeftBumper&&LeftBumper==Count-1,
               "Left-handed: Off by default, [interactions] left_handed Off / On, explained, its own change bit, appended after the haptics (Weapons collide after it)");
         const auto* row=content::RowOf(LeftHanded);
         Check(row&&!row->beside&&row->page==View::Hands&&row->kind==content::RowKind::Toggle&&std::strcmp(row->label,"Left-handed (experimental)")==0&&
@@ -1075,6 +1075,24 @@ int main(int argc,char** argv){
         Check(t.Click({Kind::Apply}).changed==((ChangeMask{1}<<LeftHanded)|(ChangeMask{1}<<LeftHandedSticks)),"Apply saves the two switches, nothing else");
         Model u;Snapshot saved;saved.ready=true;saved.values[LeftHanded]=1;u.Open(saved);layout::Press(u,{Kind::Set,LeftHandedSticks,0,1},0);
         Check(u.Click({Kind::Apply}).changed==(ChangeMask{1}<<LeftHandedSticks),"with Left-handed saved, Apply saves only the sticks' switch");
+    }
+    {   // Steam Frame bumpers (controllers::Bumper): Off by default, a row a hand, only with a Frame controller in it
+        using framevr::controllers::Bumper;using framevr::controllers::Labels;using framevr::controllers::Layout;
+        for(const Key k:{RightBumper,LeftBumper}){
+            const auto& d=Definitions[k];const auto* row=content::RowOf(k);
+            Check(std::wstring(d.section)==L"interactions"&&std::wstring(d.key)==(k==RightBumper?L"right_bumper":L"left_bumper")&&
+                  d.defaultValue==0&&d.min==0&&d.max==2&&d.step==1&&k<ChangeMask::Bits&&HelpText(k)[0],"bumpers: [interactions], Off by default, explained");
+            Check(Normalize(k,2)==2&&Normalize(k,3)==0&&Normalize(k,1.5f)==0,"an unknown bumper choice is Off");
+            Check(row&&row->page==View::Hands&&row->kind==content::RowKind::Choice&&row->optionCount==3,"a choice of three on Controls > Hands");
+            Context c;(k==RightBumper?c.rightBumper:c.leftBumper)=true;
+            Check(RowShown(k,Defaults(),c)&&!RowShown(k==RightBumper?LeftBumper:RightBumper,Defaults(),c)&&!RowShown(k,Defaults(),{}),"shown for the hand that holds a Frame controller");
+            Model m;Snapshot ready;ready.ready=true;m.Open(ready);m.SetContext(c);layout::Press(m,{Kind::Set,k,0,2},0);
+            Check(m.Get()[k]==2&&m.Click({Kind::Apply}).changed==(ChangeMask{1}<<k),"Apply saves only it");
+        }
+        auto v=Defaults();v[RightBumper]=2;v[LeftBumper]=1;
+        const auto frame=hooks::Bumpers(v,Labels{{Layout::Frame,Layout::Frame}}),mixed=hooks::Bumpers(v,Labels{{Layout::Touch,Layout::Frame}});
+        Check(frame[0]==Bumper::Secondary&&frame[1]==Bumper::Primary,"each hand its own choice");
+        Check(mixed[0]==Bumper::Off&&mixed[1]==Bumper::Primary,"another controller keeps its grip layer");
     }
     {   // Props have weight (prop_heft.h): On by default, a switch under Knock over small props, shown while it is on, saved alone
         Check(Defaults()[PropHeft]==1&&std::wstring(Definitions[PropHeft].section)==L"interactions"&&
