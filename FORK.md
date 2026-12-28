@@ -43,10 +43,12 @@ D2RLoader refuses a join when host and client don't run the same gameplay setup.
 
 - **Upstream's DLL is compared byte for byte.** Any rebuild, even one log line different, can't
   play with the official DLL, and two official versions can't play together either.
-- **Our builds embed `[d2rl] match`** ([vr/pcvr_netmatch.toml](vr/pcvr_netmatch.toml)). They're
-  compared by plugin id, version, plugin ABI, flags and `netcompat`, not by bytes. Two of our
-  builds of the same upstream version and `netcompat` play together even when their code differs.
-  You don't need to swap DLLs for every fix.
+- **Our builds embed `[d2rl] match`** ([vr/pcvr_netmatch.toml](vr/pcvr_netmatch.toml)), but under
+  D2RLoader 1.4.1 that only adds `netcompat` to the comparison; the DLL's binary identity is still
+  compared too. Measured 2026-12-28: two builds of the same commit, one per machine, were refused
+  ("shared plugin changed"), and a rebuild changed the `shared-plugin` fingerprint row.
+  **Host and client must run the same DLL file.** Publish the host's DLL as a release asset and have
+  every player install it (see release v0.4.3-local.2).
 - **Before joining**, both players compare the `Setup checksum` line (a short code such as `SQAY`)
   in `<D2R folder>\d2rloader\logs\d2rloader.log`. Same code: the join works. Different: compare the
   `[FINGERPRINT]` table above it to see which group differs.
